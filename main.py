@@ -60,6 +60,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
             legacy = cfg.get(key)
             return default if legacy is None else legacy
 
+        def _bget(section: dict, key: str, default: bool) -> bool:
+            val = section.get(key, default)
+            return default if val is None else bool(val)
+
         self.max_tokens = int(_pick(basic, "max_tokens", 10000))
         self.chars_per_token = float(_pick(basic, "chars_per_token", 2.0))
         self.check_interval = int(_pick(basic, "check_interval_seconds", 60))
@@ -111,7 +115,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self.enable_summary_logging = bool(sec.get("enable_summary_logging", False))
 
         # 摘要输入预处理（借鉴 CCS preprocessor：超长 tool 结果/图片描述先压缩再摘要）
-        self.preprocess_tool_results = bool(sec.get("preprocess_tool_results", True))
+        self.preprocess_tool_results = _bget(sec, "preprocess_tool_results", True)
         _tmc = sec.get("tool_result_max_chars", 2000)
         self.tool_result_max_chars = int(_tmc if _tmc is not None else 2000)
         # sync 关键路径默认不做预处理（预处理可能耗时数分钟，只留在预热/async 后台）
@@ -120,14 +124,14 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self.merge_timeout_sec = float(sec.get("merge_timeout_sec", 120.0) or 120.0)
 
         # 累积摘要（借鉴 CCS：旧摘要 + 新增量合并，不再层层有损叠加）
-        self.cumulative_summary = bool(sec.get("cumulative_summary", True))
+        self.cumulative_summary = _bget(sec, "cumulative_summary", True)
         self.merge_prompt_template = str(sec.get("merge_prompt_template", "") or "")
         self.self_compress_prompt_template = str(
             sec.get("self_compress_prompt_template", "") or ""
         )
 
         # 持续后台压缩：超过阈值后每轮回复后都压缩，重开时直接收割
-        self.preheat_summary = bool(sec.get("preheat_summary", True))
+        self.preheat_summary = _bget(sec, "preheat_summary", True)
         try:
             self.preheat_ratio = float(sec.get("preheat_ratio", 0.7))
         except (TypeError, ValueError):
@@ -155,7 +159,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self.background_merge_timeout_sec = float(
             sec.get("background_merge_timeout_sec", 120.0) or 120.0
         )
-        self.replace_concat_after_merge = bool(sec.get("replace_concat_after_merge", True))
+        self.replace_concat_after_merge = _bget(sec, "replace_concat_after_merge", True)
         self.background_merge_retry_interval_sec = float(
             sec.get("background_merge_retry_interval_sec", 30.0) or 30.0
         )
@@ -467,6 +471,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
             now = time.time()
             own_list[:] = [e for e in own_list
                            if isinstance(e, (list, tuple)) and len(e) >= 2
+                           and isinstance(e[1], (int, float))
                            and (e[1] == 0.0 or now - e[1] < 60.0)]
             if own_list:
                 old_flat = [
@@ -1254,6 +1259,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
             for _k in list(self._own_deletes):
                 lst = self._own_deletes.get(_k) or []
                 lst = [e for e in lst if isinstance(e, (list, tuple)) and len(e) >= 2
+                       and isinstance(e[1], (int, float))
                        and now_ts - e[1] <= 60.0]
                 if lst:
                     self._own_deletes[_k] = lst
@@ -1633,9 +1639,9 @@ class AutoDeleteSessionPlugin(BasePlugin):
                     if self.enable_summary_logging:
                         logger.info(f"[摘要调试] [持续压缩] {sid} 谱系已变更，不写入 pending")
                     return
-                if len(self._preheat_pending) > 256 and sid not in self._preheat_pending:
+                if len(self._preheat_pending) >= 256 and sid not in self._preheat_pending:
                     for _k in list(self._preheat_pending):
-                        if len(self._preheat_pending) <= 256:
+                        if len(self._preheat_pending) <= 255:
                             break
                         if _k == sid:
                             continue

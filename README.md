@@ -179,7 +179,7 @@ A: ADS 按 `字符数 / chars_per_token` 估算，只统计会话记忆（不含
   - **清空/删除会话**时同步清理 `_dynamic_keep_turns` / `_token_still_over` / `_last_reset_time` / `last_check`（防旧降级状态污染同一 sid 的新会话）。
 - **配置/文档**：`chars_per_token` 下限 1 → 0.5（中文 0.9 字符/token 场景可配）；`summarize_mode` 提示词与 2.1.x 实际行为（append 策略未就绪先带旧摘要重开、后台补写）对齐；`rounds`/`either` 模式下 keep 同时钳制到 `rounds_limit - 1`（修复 rounds 触发时 keep 覆盖全部轮次导致空转）。
 - **自查补充修复（2.1.8 复审）**：`tokens` 模式 `rounds==1` 时不再每个检查间隔空转打日志（`still_over` 正确置位，两三轮内收敛到 keep=1 并停）；空转判定前移到取消后台任务/递增谱系之前（不再让在飞摘要任务被无谓作废）；`/resum` 遇到「摘要头 + ≤keep 轮」返回「没有可压缩的历史」而不是「失败：内部错误」；手动 `/resum` 不再套 rounds 触发上限（尊重 `keep_recent_turns`）；`_forget_session` 一并清理 `_own_deletes`。
-- **健壮性收尾**：`_own_deletes` 改为 per-sid 列表（保留 60s 内多次自删指纹，连续极速重开不误吞）；摘要 store 超 500 条按更新时间裁剪；`_preheat_pending` 超 256 条清理无在飞任务的旧条目；section 显式 `null` 回退默认/旧值不崩。
+- **健壮性收尾**：显式 null 的布尔配置项回落默认（不再静默关掉 cumulative/preprocess/preheat/replace）；`_own_deletes` 校验时间戳类型；摘要 store 同秒更新刷新插入顺序；`_own_deletes` 改为 per-sid 列表（保留 60s 内多次自删指纹，连续极速重开不误吞）；摘要 store 超 500 条按更新时间裁剪；`_preheat_pending` 超 256 条清理无在飞任务的旧条目；section 显式 `null` 回退默认/旧值不崩。
 - **旧配置一次性迁移**：`initialize()` 若发现 1.x 顶层扁平键，会迁入 section 并回写配置文件（旧键移除），且只覆盖仍为框架默认值的 section 字段——用户已在 section 自定义的非默认值优先保留；`_pick` 遇旧键为 null 回落 section；后台合并/自压缩任务结束按身份摘除、谱系清理只保留仍活跃任务/pending 条目。
 - **市场兼容与健壮性（2.1.8 二轮）**：`handle_ccs_conflict` 补充扫描 `plugins` 目录 `manifest.json`——3.x 按目录顺序逐个加载，若 CCS 排在本插件之后，`has_plugin` 为 False 会漏判互斥；现在任意加载顺序都会提前 `set_plugin_enabled(False)`（实测 ADS→CCS / CCS→ADS 均只剩一个生效）。`_forget_session` 谱系改为递增（防止清空时在飞旧任务 gen=0 又匹配上重置后的 0），并清理空闲 per-sid 锁与过期 `_own_deletes` 记录。
 - **兼容性收尾（三轮）**：1.x 旧扁平配置（顶层 `max_tokens` 等）在框架预填 section 默认值后仍优先采用旧值（`_pick` 跨版本取值）；`_host_window()` 对 3.5.x property 抛错做兜底；`_forget_session` 谱系字典超过 1024 条时清理无在飞任务/未持锁的旧条目。
