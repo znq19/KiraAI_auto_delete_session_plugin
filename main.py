@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 import json
 import time
@@ -225,6 +226,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
         # 后台合并成功后等待替换框架记忆的新摘要：sid -> final_summary
         self._pending_replace: Dict[str, str] = {}
         self._pending_replace_gen: Dict[str, int] = {}
+        # 替换前记忆中应存在的摘要头（旧 final）：头部被别的写者换掉时拒绝覆盖
+        self._pending_replace_base: Dict[str, str] = {}
+        # write_through=False 自己 delete_session 触发的事件指纹（忽略自删事件）
+        self._own_deletes: Dict[str, tuple] = {}
         # 框架原生窗口裁掉的旧 chunk（只缓冲，不单独调 LLM；重开/预热时并入摘要）
         self._discard_pending: Dict[str, List[List[dict]]] = {}
         # 缓冲上限（内部常量，不是用户配置）：防止阈值/窗口长期不匹配时无限增长
@@ -337,6 +342,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self._preheat_pending.clear()
         self._pending_replace.clear()
         self._pending_replace_gen.clear()
+        self._pending_replace_base.clear()
+        self._own_deletes.clear()
         self._discard_pending.clear()
         self._discard_warned.clear()
         self._reset_gen.clear()
@@ -362,11 +369,35 @@ class AutoDeleteSessionPlugin(BasePlugin):
             self._forget_session(sid)
 
     async def _on_session_deleted_event(self, event):
-        """框架会话被删除：丢弃该会话的累计摘要与暂存。"""
+        """框架会话被删除：丢弃该会话的累计摘要与暂存。
+
+        write_through=False 路径会自己 delete_session 再重建：这类自删事件不能
+        清掉本次重开刚写的累计摘要/后台任务，按删除前记忆指纹识别并忽略一次。
+        """
         payload = getattr(event, "payload", None) or {}
         sid = payload.get("session")
-        if sid:
-            self._forget_session(sid)
+        if not sid:
+            return
+        own_fp = self._own_deletes.pop(sid, None)
+        if own_fp:
+            fp, ts = own_fp if isinstance(own_fp, tuple) else (own_fp, 0.0)
+            old_flat = [
+                m for c in (payload.get("old_memory") or []) if isinstance(c, list)
+                for m in c
+            ]
+            if self._flat_fp(old_flat) == fp and (ts == 0.0 or time.time() - ts < 60.0):
+                logger.info(f"会话 {sid} 的自删除事件（write_through=False 重建）已忽略")
+                return
+        self._forget_session(sid)
+
+    @staticmethod
+    def _flat_fp(flat: List[Any]) -> str:
+        """扁平消息列表的内容指纹（role+文本前 200 字），用于识别自删事件。"""
+        fps = []
+        for m in flat or []:
+            if isinstance(m, dict):
+                fps.append(message_fingerprint(m))
+        return hashlib.sha1("|".join(fps).encode("utf-8")).hexdigest()
 
     async def _on_memory_updated_event(self, event):
         """框架原生窗口裁掉了旧 chunk：只缓冲，不调 LLM、不写记忆、不改触发。
@@ -419,10 +450,15 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self._preheat_pending.pop(sid, None)
         self._pending_replace.pop(sid, None)
         self._pending_replace_gen.pop(sid, None)
+        self._pending_replace_base.pop(sid, None)
         self._discard_pending.pop(sid, None)
         self._discard_warned.pop(sid, None)
         self._reset_gen.pop(sid, None)
         self._last_post_eid.pop(sid, None)
+        self._dynamic_keep_turns.pop(sid, None)
+        self._token_still_over.pop(sid, None)
+        self._last_reset_time.pop(sid, None)
+        self.last_check.pop(sid, None)
         for tasks in (self._summary_tasks, self._preheat_tasks, self._background_merge_tasks):
             t = tasks.pop(sid, None)
             if t is not None and not t.done():
@@ -512,12 +548,18 @@ class AutoDeleteSessionPlugin(BasePlugin):
         return host
 
     def _clamped_keep(self, keep_turns: int) -> int:
-        """keep 必须 < 框架窗口，否则重开后融合头部摘要会被框架原生截断。"""
+        """keep 必须 < 框架窗口，否则重开后融合头部摘要会被框架原生截断。
+
+        rounds / either 模式下还要 < rounds 触发上限，否则触发时保留轮数
+        覆盖全部轮次（dropped 为空）⇒ 重开空转，永远压不下来。
+        """
         cap = max(1, self._host_window() - 1)
+        if self.trigger_mode in ("rounds", "either"):
+            cap = min(cap, max(1, self._rounds_limit() - 1))
         if keep_turns > cap:
             logger.warning(
-                f"保留轮数 {keep_turns} >= 框架窗口 {self._host_window()}，"
-                f"钳制为 {cap} 防止框架截断头部摘要"
+                f"保留轮数 {keep_turns} 超过上限（窗口/rounds 触发），"
+                f"钳制为 {cap} 防止框架截断头部摘要或重开空转"
             )
             return cap
         return keep_turns
@@ -777,26 +819,98 @@ class AutoDeleteSessionPlugin(BasePlugin):
         - gen 不一致：期间又重开过，结果过期；
         - expected_head 非 None：头部摘要必须仍等于它，否则让调用方重新合并；
         - only_if_summary_head：头部没有摘要就不写（用于后台替换路径）。
+
+        3.0 下读-改-写尽量在框架 `_write_lock` 内一次完成（避免 read 之后、
+        write 之前框架 update_memory 追加的回合被旧快照覆盖）；框架未暴露
+        所需内部接口时回退到「等锁→读→写」的兼容路径。
         """
         if self._reset_gen.get(sid, 0) != gen:
             return False, ""
+        new_summary = (new_summary or "").strip()
+        if not new_summary:
+            return False, ""
+
+        def _head_of(chunks) -> str:
+            if chunks and is_summary_chunk(chunks[0]):
+                return extract_summary_text(str(chunks[0][0].get("content", "") or ""))
+            return ""
+
+        def _fuse(chunks, head_now):
+            """返回 (ok, head_now, new_chunks)。"""
+            if expected_head is not None and head_now != (expected_head or "").strip():
+                return False, head_now, None
+            if only_if_summary_head and not (chunks and is_summary_chunk(chunks[0])):
+                return False, head_now, None
+            if not chunks:
+                # 会话已空/已删：不凭空创建只有摘要的会话
+                return False, head_now, None
+            if head_now == new_summary:
+                # 摘要未变化：不写盘（避免无意义的写事件与竞态窗口）
+                return True, head_now, None
+            summary_msg = build_summary_chunk(new_summary)[0]
+            if is_summary_chunk(chunks[0]):
+                chunks[0] = [summary_msg] + list(chunks[0][1:])
+            else:
+                chunks[0] = [summary_msg] + list(chunks[0])
+            return True, head_now, chunks
+
+        sm = self.session_mgr
+        lock = getattr(sm, "_write_lock", None)
+        db = getattr(sm, "db", None)
+        save = getattr(sm, "_save_session", None)
+        save_sig_ok = False
+        if callable(save):
+            try:
+                _params = inspect.signature(save).parameters
+                save_sig_ok = len(_params) >= 4 or any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL
+                    for p in _params.values()
+                )
+            except (TypeError, ValueError):
+                save_sig_ok = False
+        if (
+            lock is not None
+            and db is not None
+            and save_sig_ok
+            and hasattr(db, "get_chat_session")
+        ):
+            try:
+                from core.chat.memory_metadata import normalize_memory
+            except Exception:
+                normalize_memory = None
+            if normalize_memory is not None:
+                async with lock:
+                    if self._reset_gen.get(sid, 0) != gen:
+                        return False, ""
+                    row = await db.get_chat_session(sid)
+                    old_content = list((row or {}).get("content") or [])
+                    chunks = [list(c) for c in old_content]
+                    head_now = _head_of(chunks)
+                    ok, head_now, new_chunks = _fuse(chunks, head_now)
+                    if new_chunks is None:
+                        return ok, head_now
+                    new_content = normalize_memory(new_chunks, previous=old_content)
+                    await save(
+                        sid,
+                        {"content": new_content},
+                        "session_memory_written",
+                        {
+                            "session": sid,
+                            "old_memory": old_content,
+                            "new_memory": new_content,
+                        },
+                    )
+                return True, head_now
+
         await self._wait_framework_write_lock()
+        if self._reset_gen.get(sid, 0) != gen:
+            return False, ""
         chunks = await self._sm_read_chunks(sid)
-        head_now = ""
-        if chunks and is_summary_chunk(chunks[0]):
-            head_now = extract_summary_text(str(chunks[0][0].get("content", "") or ""))
-        if expected_head is not None and head_now != (expected_head or "").strip():
-            return False, head_now
-        if only_if_summary_head and not (chunks and is_summary_chunk(chunks[0])):
-            return False, head_now
-        summary_msg = build_summary_chunk(new_summary)[0]
-        if chunks and is_summary_chunk(chunks[0]):
-            chunks[0] = [summary_msg] + list(chunks[0][1:])
-        elif chunks:
-            chunks[0] = [summary_msg] + list(chunks[0])
-        else:
-            chunks = [[summary_msg]]
-        await self._sm_write_chunks(sid, chunks)
+        head_now = _head_of(chunks)
+        ok, head_now, new_chunks = _fuse(chunks, head_now)
+        if new_chunks is None:
+            return ok, head_now
+        await self._sm_write_chunks(sid, new_chunks)
         return True, head_now
 
     async def _summarize_dropped(
@@ -840,8 +954,12 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    pass
-            self._preheat_tasks.pop(sid, None)
+                    # 超时只是调用方等不及：任务仍在跑，保留注册防止下次调度
+                    # 再起一个同 sid 叠加（重复 LLM 费用）；任务完成后自行清理
+                    return (self._preheat_pending.get(sid) or {}).get("final")
+            # 任务已完成：仅当注册表仍指向它时才摘除（防误删后继任务）
+            if self._preheat_tasks.get(sid) is task:
+                self._preheat_tasks.pop(sid, None)
 
         pend = self._preheat_pending.get(sid)
         if not pend:
@@ -962,6 +1080,19 @@ class AutoDeleteSessionPlugin(BasePlugin):
         sm = self.session_mgr
         if hasattr(sm, "get_memory_count"):
             return sm.get_memory_count(sid)
+        # 3.5.x：轻量 SQL 计数，不必把整段 content 读出来只为 len()
+        counter = getattr(sm, "get_session_message_counts", None)
+        if callable(counter):
+            try:
+                res = counter(sid)
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, dict):
+                    return int(res.get(sid, 0) or 0)
+                if isinstance(res, int):
+                    return res
+            except Exception:
+                pass
         s = await sm.get_session(sid, ensure_session=False)
         return len(s.content) if s else 0
 
@@ -987,6 +1118,12 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 await sm.update_session(sid, content=new_chunks)
             logger.info(f"✅ 新历史已覆写（write-through）: {len(new_chunks)} 个chunk")
             return
+        # write_through=False：删除前记录当前记忆指纹，用于忽略这次自删事件
+        try:
+            old_flat = await self._sm_read_flat(sid)
+            self._own_deletes[sid] = (self._flat_fp(old_flat), time.time())
+        except Exception:
+            pass
         res = sm.delete_session(sid)
         if inspect.isawaitable(res):
             await res
@@ -1071,6 +1208,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
                     if not pend:
                         return
                     captured_fp = pend.get("fp")
+                    captured_gen = self._reset_gen.get(sid, 0)
+                    old_final = pend.get("final") or ""
                     parts = list(pend.get("parts") or [])
                     if not parts and pend.get("final"):
                         parts = [pend["final"]]
@@ -1102,12 +1241,20 @@ class AutoDeleteSessionPlugin(BasePlugin):
                         # 写回 pending / 排队替换记忆前都要求 generation 一致，
                         # 避免旧谱系结果晚到覆盖新数据
                         current_pend = self._preheat_pending.get(sid)
-                        if current_pend and current_pend.get("fp") == captured_fp:
+                        if (
+                            current_pend
+                            and current_pend.get("fp") == captured_fp
+                            and self._reset_gen.get(sid, 0) == captured_gen
+                        ):
                             current_pend["parts"] = [new_final]
                             current_pend["final"] = new_final
                             if self.replace_concat_after_merge:
                                 self._pending_replace[sid] = new_final
-                                self._pending_replace_gen[sid] = self._reset_gen.get(sid, 0)
+                                self._pending_replace_gen[sid] = captured_gen
+                                # 只有记忆头部仍是这次合并所基于的旧 final 时才替换；
+                                # 头部被其它写者（async 摘要/KSM/reboot）更新过则放弃，
+                                # 防止旧谱系覆盖新摘要。
+                                self._pending_replace_base[sid] = old_final.strip()
                         if self.enable_summary_logging:
                             logger.info(
                                 f"[摘要调试] [后台合并] {sid} 成功，新摘要 {len(new_final)} 字符"
@@ -1149,6 +1296,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 if not pend:
                     return
                 captured_fp = pend.get("fp")
+                captured_gen = self._reset_gen.get(sid, 0)
                 final = pend.get("final") or ""
                 if len(final) <= self.max_concat_summary_chars:
                     return
@@ -1165,12 +1313,17 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 if compressed:
                     compressed = compressed.strip()
                     current_pend = self._preheat_pending.get(sid)
-                    if current_pend and current_pend.get("fp") == captured_fp:
+                    if (
+                        current_pend
+                        and current_pend.get("fp") == captured_fp
+                        and self._reset_gen.get(sid, 0) == captured_gen
+                    ):
                         current_pend["parts"] = [compressed]
                         current_pend["final"] = compressed
                         if self.replace_concat_after_merge:
                             self._pending_replace[sid] = compressed
-                            self._pending_replace_gen[sid] = self._reset_gen.get(sid, 0)
+                            self._pending_replace_gen[sid] = captured_gen
+                            self._pending_replace_base[sid] = final.strip()
                     if self.enable_summary_logging:
                         logger.info(
                             f"[摘要调试] [自压缩] {sid} 成功，"
@@ -1233,6 +1386,9 @@ class AutoDeleteSessionPlugin(BasePlugin):
             async with self._preheat_sem:
                 if self.session_mgr is None:
                     return
+                # 谱系快照：重开/清空会递增 _reset_gen；本次 LLM 结果若属于旧谱系则丢弃，
+                # 防止旧预热任务在重开后回写过期 pending 污染下一次收割。
+                captured_gen = self._reset_gen.get(sid, 0)
                 flat = await self._sm_read_flat(sid)
                 head_text, rest = self._split_head_summary(flat)
                 chunks = self._clean_and_chunk(rest)
@@ -1285,6 +1441,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 )
                 if not delta:
                     return
+                if self._reset_gen.get(sid, 0) != captured_gen:
+                    if self.enable_summary_logging:
+                        logger.info(f"[摘要调试] [持续压缩] {sid} 谱系已变更，丢弃旧结果")
+                    return
 
                 # 维护 parts 片段列表：增量则继承，全量从 base 开始
                 if is_incremental:
@@ -1319,6 +1479,11 @@ class AutoDeleteSessionPlugin(BasePlugin):
                             final = "\n".join(parts)
                         # "none"：不处理
 
+                # 谱系校验：LLM/合并期间可能已重开或清空
+                if self._reset_gen.get(sid, 0) != captured_gen:
+                    if self.enable_summary_logging:
+                        logger.info(f"[摘要调试] [持续压缩] {sid} 谱系已变更，不写入 pending")
+                    return
                 self._preheat_pending[sid] = {
                     "fp": fp,
                     "final": final,
@@ -1346,7 +1511,9 @@ class AutoDeleteSessionPlugin(BasePlugin):
             if self.enable_summary_logging:
                 logger.info(f"[摘要调试] [持续压缩] {sid} 异常（静默）: {e}")
         finally:
-            self._preheat_tasks.pop(sid, None)
+            # 仅当注册表仍指向本任务时摘除（防误删后继任务）
+            if self._preheat_tasks.get(sid) is asyncio.current_task():
+                self._preheat_tasks.pop(sid, None)
 
     # ── async 模式补写 ─────────────────────────────────────────
 
@@ -1361,6 +1528,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
         old_bg = self._background_merge_tasks.pop(sid, None)
         if old_bg and not old_bg.done():
             old_bg.cancel()
+        # 重开已发生：仍在跑的预热任务属于旧谱系（结果会被丢弃），取消省 LLM 调用
+        old_pre = self._preheat_tasks.pop(sid, None)
+        if old_pre and not old_pre.done():
+            old_pre.cancel()
         self._preheat_pending.pop(sid, None)
         task_gen = gen if gen is not None else self._reset_gen.get(sid, 0)
 
@@ -1369,48 +1540,62 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 delta = await self._summarize_dropped(sid, dropped)
                 if not delta or self.session_mgr is None:
                     return
-                async with self._get_lock(sid):
-                    chunks = await self._sm_read_chunks(sid)
-                    head_text = ""
-                    if chunks and is_summary_chunk(chunks[0]):
-                        head_text = extract_summary_text(
-                            str(chunks[0][0].get("content", "") or "")
+                # 读头部快照（不加锁；写回时由 _apply_summary_safe 校验头部/谱系）
+                chunks = await self._sm_read_chunks(sid)
+                head_text = ""
+                if chunks and is_summary_chunk(chunks[0]):
+                    head_text = extract_summary_text(
+                        str(chunks[0][0].get("content", "") or "")
+                    )
+                if self.cumulative_summary and self._summary_store is not None:
+                    has_msgs = bool(chunks) and (
+                        len(chunks) > 1 or len(chunks[0]) > 1
+                    )
+                    base = self._summary_store.sync_with_head(
+                        sid, head_text, session_has_messages=has_msgs
+                    )
+                else:
+                    base = head_text
+                # LLM 合并不持 per-sid 锁（否则并发的重开/请求会被阻塞到超时）
+                final = await self._merge_final(sid, base, delta)
+                if not final:
+                    return
+                applied = False
+                for _attempt in range(2):
+                    # 锁内只做「读头校验 + 写回」，毫秒级
+                    async with self._get_lock(sid):
+                        applied, head_now = await self._apply_summary_safe(
+                            sid, head_text, final, task_gen
                         )
+                    if applied:
+                        break
+                    if not head_now or head_now == head_text:
+                        return
+                    # 期间别人改了摘要头（另一次重开/reboot）：锁外以新头为 base 再合并一次
+                    head_text = head_now
                     if self.cumulative_summary and self._summary_store is not None:
-                        has_msgs = bool(chunks) and (
-                            len(chunks) > 1 or len(chunks[0]) > 1
-                        )
                         base = self._summary_store.sync_with_head(
-                            sid, head_text, session_has_messages=has_msgs
+                            sid, head_text, session_has_messages=True
                         )
                     else:
                         base = head_text
                     final = await self._merge_final(sid, base, delta)
                     if not final:
                         return
-                    applied, head_now = await self._apply_summary_safe(
-                        sid, head_text, final, task_gen
-                    )
-                    if not applied and head_now and head_now != head_text:
-                        # 期间别人改了摘要头（另一次重开/reboot）：以新头为 base 再合并一次
-                        final = await self._merge_final(sid, head_now, delta)
-                        if not final:
-                            return
-                        applied, _ = await self._apply_summary_safe(
-                            sid, head_now, final, task_gen
-                        )
-                    if not applied:
-                        return
-                    if self.cumulative_summary and self._summary_store is not None:
-                        self._summary_store.set(sid, final)
-                        self._summary_store.save()
-                    logger.info(f"✅ [async] 累计摘要已补写入会话 {sid} 首部")
+                if not applied:
+                    return
+                if self.cumulative_summary and self._summary_store is not None:
+                    self._summary_store.set(sid, final)
+                    self._summary_store.save()
+                logger.info(f"✅ [async] 累计摘要已补写入会话 {sid} 首部")
             except asyncio.CancelledError:
                 pass
             except Exception as e:
                 logger.exception(f"[async] 摘要补写失败 sid={sid}")
             finally:
-                self._summary_tasks.pop(sid, None)
+                # 仅当注册表仍指向本任务时摘除（防误删后继任务）
+                if self._summary_tasks.get(sid) is asyncio.current_task():
+                    self._summary_tasks.pop(sid, None)
 
         self._summary_tasks[sid] = asyncio.create_task(_run())
 
@@ -1492,6 +1677,17 @@ class AutoDeleteSessionPlugin(BasePlugin):
             logger.info(
                 f"[摘要调试] 待删除历史: {len(dropped)} 条, base={len(base)} 字符"
             )
+
+        # 没有任何可丢弃轮次（rounds <= keep）且摘要头无需修复：重开只会写回同一份
+        # 记忆（空转重写，破坏前缀缓存）。直接跳过，由调用方标记 still_over 驱动
+        # 下次降级保留轮数。
+        if not dropped and not overflow and (
+            not base or (head_text or "").strip() == (base or "").strip()
+        ):
+            logger.info(
+                f"会话 {sid} 没有可压缩轮次（保留轮数={keep_turns}），跳过空转重开"
+            )
+            return None
 
         # 3) 持续后台压缩 → 收割；否则 sync 现场生成 delta；async 延后
         # delta_dropped：本次重开后仍需异步补写的范围（收割命中时 = 锚点之后的新增部分）
@@ -1604,6 +1800,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
         )
         if should_schedule_async:
             self._schedule_async_summary(sid, delta_dropped, gen=reset_gen)
+        # 谱系已变更：仍在跑的旧预热任务结果必定过期，取消避免浪费 LLM 调用
+        stale_pre = self._preheat_tasks.pop(sid, None)
+        if stale_pre is not None and not stale_pre.done():
+            stale_pre.cancel()
         # 缓冲已进入本次摘要输入（或本次模式为 off），落盘后清空
         self._discard_pending.pop(sid, None)
         _pend = self._preheat_pending.get(sid)
@@ -1739,9 +1939,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
             new_summary = self._pending_replace.pop(sid, None)
             if new_summary:
                 gen = self._pending_replace_gen.pop(sid, self._reset_gen.get(sid, 0))
+                expected = self._pending_replace_base.pop(sid, None)
                 async with self._get_lock(sid):
-                    applied, _ = await self._apply_summary_safe(
-                        sid, None, new_summary, gen, only_if_summary_head=True
+                    applied, head_now = await self._apply_summary_safe(
+                        sid, expected, new_summary, gen, only_if_summary_head=True
                     )
                     if applied:
                         if self.cumulative_summary and self._summary_store is not None:
@@ -1751,6 +1952,13 @@ class AutoDeleteSessionPlugin(BasePlugin):
                             f"✅ [后台合并] 会话 {sid} 摘要已替换为合并版 "
                             f"({len(new_summary)} 字符)"
                         )
+                    elif expected is not None and head_now and head_now != expected.strip():
+                        # 头部已被其它写者（async 摘要/KSM/reboot）更新：放弃旧谱系替换，
+                        # 避免用旧 base 合并出的版本覆盖更新的摘要。
+                        if self.enable_summary_logging:
+                            logger.info(
+                                f"[摘要调试] [后台合并] {sid} 头部已变更，放弃替换"
+                            )
 
             # 同一回合的多个 step 只做一次 DB 读 + 汇总（多步 agent 去重）
             eid = getattr(event, "event_id", None)
@@ -1877,6 +2085,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
                         logger.warning(
                             f"重开后估算 token={est} 仍超 {self.max_tokens}，下次触发将降级保留轮数"
                         )
+                elif tokens_over and rounds > 1:
+                    # 空转重开被跳过（rounds <= keep，没有可丢弃轮次）：标记仍超预算，
+                    # 下次检查按既有降级逻辑减半 keep（避免无意义改写破坏前缀缓存）。
+                    self._token_still_over[sid] = True
             except Exception:
                 logger.exception(f"重开检查失败（已保护现场） sid={sid}")
                 return

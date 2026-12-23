@@ -277,7 +277,8 @@ def main() -> int:
             _svc = DatabaseService(_dbm)
             await _svc.init_tables()  # 建表（含 database_migrations）
             sess = SessionManager(db=_svc, kira_config=cfg, event_bus=None)
-            await sess.initialize()
+            if hasattr(sess, "initialize"):
+                await sess.initialize()
         ctx.session_mgr = sess  # 构造完成后挂回共享 ctx（占位期是 None）
         from core.chat import Session, MessageChain, User
         from core.chat.message_utils import (KiraMessageBatchEvent, KiraMessageEvent,
@@ -741,6 +742,226 @@ def main() -> int:
         check("S20 新裁剪进入预热", pend20b.get("buf_count") == 1,
               f"buf_count={pend20b.get('buf_count')}")
         await plugin20.terminate()
+
+        # ---- S21 async 摘要合并不持 per-sid 锁（不阻塞并发重开）----
+        sid21 = "test:dm:s21"
+        plugin21 = Plugin(ctx, mk_cfg())
+        await plugin21.initialize()
+        await seed(sid21, 4, "s21")
+        await plugin21._apply_summary_safe(
+            sid21, None, "BASE-HEAD", plugin21._reset_gen.get(sid21, 0),
+            only_if_summary_head=False,
+        )
+        gate21 = asyncio.Event()
+        started21 = asyncio.Event()
+
+        async def _slow_merge21(sid, base, delta):
+            started21.set()
+            await gate21.wait()
+            return "MERGED-HEAD-21"
+
+        plugin21._merge_final = _slow_merge21
+        plugin21._schedule_async_summary(
+            sid21, [{"role": "user", "content": "DROPPED-21"}],
+            gen=plugin21._reset_gen.get(sid21, 0),
+        )
+        await asyncio.wait_for(started21.wait(), 5)
+        check("S21 merge LLM 调用期间不持 per-sid 锁",
+              not plugin21._get_lock(sid21).locked())
+        t21 = plugin21._summary_tasks.get(sid21)
+        gate21.set()
+        await asyncio.wait_for(t21, 5)
+        head21 = ""
+        s21rec = await sess.get_session(sid21, ensure_session=False)
+        if s21rec and s21rec.content and s21rec.content[0]:
+            head21 = module.extract_summary_text(str(s21rec.content[0][0].get("content", "")))
+        check("S21 锁外合并后摘要正常写回", head21 == "MERGED-HEAD-21", head21)
+        await plugin21.terminate()
+
+        # ---- S22 后台替换校验头部（不覆盖更新后的摘要）----
+        sid22 = "test:dm:s22"
+        plugin22 = Plugin(ctx, mk_cfg())
+        await plugin22.initialize()
+        await seed(sid22, 4, "s22")
+        await plugin22._apply_summary_safe(
+            sid22, None, "NEWER-HEAD", plugin22._reset_gen.get(sid22, 0),
+            only_if_summary_head=False,
+        )
+        plugin22._pending_replace[sid22] = "MERGED-FROM-OLD"
+        plugin22._pending_replace_gen[sid22] = plugin22._reset_gen.get(sid22, 0)
+        plugin22._pending_replace_base[sid22] = "OLD-BASE"
+        await plugin22.post_reply_continuous_compress(
+            types.SimpleNamespace(sid=sid22, event_id="e22")
+        )
+        head22 = ""
+        s22rec = await sess.get_session(sid22, ensure_session=False)
+        if s22rec and s22rec.content and s22rec.content[0]:
+            head22 = module.extract_summary_text(str(s22rec.content[0][0].get("content", "")))
+        check("S22 头部已更新时拒绝旧谱系替换", head22 == "NEWER-HEAD", head22)
+        await plugin22.terminate()
+
+        # ---- S23 收割超时保留运行中任务（不重复调度）----
+        sid23 = "test:dm:s23"
+        plugin23 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 2, "max_tokens": 999999},
+            section_summary_optimize={"continuous_merge_strategy": "append_then_merge",
+                                      "preheat_summary": True},
+        ))
+        await plugin23.initialize()
+        await seed(sid23, 8, "s23")
+        gate23 = asyncio.Event()
+        started23 = asyncio.Event()
+
+        async def _slow_sum23(sid, msgs, preprocess=None):
+            started23.set()
+            await gate23.wait()
+            return "PRE-23"
+
+        plugin23._summarize_dropped = _slow_sum23
+        plugin23._schedule_continuous_compression(sid23)
+        await asyncio.wait_for(started23.wait(), 5)
+        t23 = plugin23._preheat_tasks.get(sid23)
+        await plugin23._harvest_continuous_compression(sid23, timeout=0.05)
+        check("S23 收割超时后任务仍保留在注册表",
+              plugin23._preheat_tasks.get(sid23) is t23)
+        gate23.set()
+        await asyncio.wait_for(t23, 5)
+        check("S23 任务结束后按身份清理注册表",
+              plugin23._preheat_tasks.get(sid23) is None)
+        await plugin23.terminate()
+
+        # ---- S24 清空/删除会话时清理降级与节流状态 ----
+        sid24 = "test:dm:s24"
+        plugin24 = Plugin(ctx, mk_cfg())
+        await plugin24.initialize()
+        plugin24._dynamic_keep_turns[sid24] = 1
+        plugin24._token_still_over[sid24] = True
+        plugin24._last_reset_time[sid24] = 123.0
+        plugin24.last_check[sid24] = 123.0
+        plugin24._forget_session(sid24)
+        check("S24 _forget_session 清理降级/超限/节流状态",
+              sid24 not in plugin24._dynamic_keep_turns
+              and sid24 not in plugin24._token_still_over
+              and sid24 not in plugin24._last_reset_time
+              and sid24 not in plugin24.last_check)
+        await plugin24.terminate()
+
+        # ---- S25 write_through=False 自删事件不清理本次重开摘要 ----
+        sid25 = "test:dm:s25"
+        plugin25 = Plugin(ctx, mk_cfg(
+            section_reset={"write_through": False, "trigger_mode": "tokens",
+                           "trigger_rounds": 0, "move_time_to_tail": True},
+        ))
+        await plugin25.initialize()
+        await seed(sid25, 3, "s25")
+        rec25 = await sess.get_session(sid25, ensure_session=False)
+        old_chunks25 = [list(c) for c in (rec25.content if rec25 else [])]
+        plugin25._summary_store.set(sid25, "KEEP-S25")
+        await plugin25._write_back(sid25, [[{"role": "user", "content": "NEW-S25"}]])
+        class _DelEv25:
+            payload = {"session": sid25, "old_memory": old_chunks25}
+        await plugin25._on_session_deleted_event(_DelEv25())
+        check("S25 自删事件被忽略、摘要保留",
+              plugin25._summary_store.get(sid25) == "KEEP-S25",
+              plugin25._summary_store.get(sid25))
+        await plugin25.terminate()
+
+        # ---- S26 无 dropped 时跳过空转重开 ----
+        sid26 = "test:dm:s26"
+        plugin26 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 5, "max_tokens": 999999},
+        ))
+        await plugin26.initialize()
+        await seed(sid26, 2, "s26")
+        before26 = (await sess.get_session(sid26, ensure_session=False)).content
+        nf26 = await plugin26._do_reset_with_summary(sid26, 5, reason="test26")
+        after26 = (await sess.get_session(sid26, ensure_session=False)).content
+        check("S26 没有可丢弃轮次时跳过空转重开",
+              nf26 is None and before26 == after26)
+        await plugin26.terminate()
+
+        # ---- S27 摘要未变化时不写盘 ----
+        sid27 = "test:dm:s27"
+        plugin27 = Plugin(ctx, mk_cfg())
+        await plugin27.initialize()
+        await seed(sid27, 2, "s27")
+        await plugin27._apply_summary_safe(
+            sid27, None, "SAME-HEAD", plugin27._reset_gen.get(sid27, 0),
+            only_if_summary_head=False,
+        )
+        writes27 = {"n": 0}
+        _orig_write27 = plugin27._sm_write_chunks
+
+        async def _count_write27(sid, chunks):
+            writes27["n"] += 1
+            return await _orig_write27(sid, chunks)
+
+        plugin27._sm_write_chunks = _count_write27
+        applied27, _ = await plugin27._apply_summary_safe(
+            sid27, "SAME-HEAD", "SAME-HEAD", plugin27._reset_gen.get(sid27, 0),
+            only_if_summary_head=False,
+        )
+        check("S27 摘要文本未变时跳过写盘",
+              applied27 and writes27["n"] == 0, f"writes={writes27['n']}")
+        await plugin27.terminate()
+
+        # ---- S28 3.0 锁内读改写：并发 append 不丢回合 ----
+        if hasattr(sess, "db") and sess.db is not None:
+            sid28 = "test:dm:s28"
+            plugin28 = Plugin(ctx, mk_cfg())
+            await plugin28.initialize()
+            await seed(sid28, 3, "s28")
+            orig_get_row = sess.db.get_chat_session
+            gate28 = asyncio.Event()
+            started28 = asyncio.Event()
+            first28 = {"v": True}
+
+            async def _slow_get_row(session, **kw):
+                res = await orig_get_row(session, **kw)
+                if session == sid28 and first28["v"]:
+                    first28["v"] = False
+                    started28.set()
+                    await gate28.wait()
+                return res
+
+            sess.db.get_chat_session = _slow_get_row
+            t_apply28 = asyncio.create_task(plugin28._apply_summary_safe(
+                sid28, None, "HEAD-28", plugin28._reset_gen.get(sid28, 0),
+                only_if_summary_head=False,
+            ))
+            await asyncio.wait_for(started28.wait(), 5)
+            t_append28 = asyncio.create_task(sess.update_memory(
+                sid28,
+                [{"role": "user", "content": "MEANWHILE-Q"},
+                 {"role": "assistant", "content": "MEANWHILE-A"}],
+            ))
+            await asyncio.sleep(0.05)
+            gate28.set()
+            applied28, _ = await asyncio.wait_for(t_apply28, 5)
+            await asyncio.wait_for(t_append28, 5)
+            sess.db.get_chat_session = orig_get_row
+            rec28 = await sess.get_session(sid28, ensure_session=False)
+            flat28 = rec28.flatten_content() if rec28 else []
+            kept28 = any("MEANWHILE-Q" in str(m.get("content", "")) for m in flat28)
+            check("S28 锁内读改写不丢失并发追加的回合",
+                  applied28 and kept28, f"applied={applied28} kept={kept28}")
+            await plugin28.terminate()
+
+        # ---- S29 rounds 触发模式下 keep 同时钳制到 rounds_limit - 1 ----
+        plugin29 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 5, "max_tokens": 999999},
+            section_reset={"write_through": True, "trigger_mode": "rounds",
+                           "trigger_rounds": 3, "move_time_to_tail": True},
+        ))
+        check("S29 rounds 模式 keep 钳制到 rounds_limit-1",
+              plugin29._clamped_keep(5) == 2, f"keep={plugin29._clamped_keep(5)}")
+        plugin29b = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 5, "max_tokens": 999999},
+            section_reset={"write_through": True, "trigger_mode": "tokens",
+                           "trigger_rounds": 3, "move_time_to_tail": True},
+        ))
+        check("S29 tokens 模式不受 rounds 钳制",
+              plugin29b._clamped_keep(5) == 5, f"keep={plugin29b._clamped_keep(5)}")
 
     asyncio.run(main_run())
 

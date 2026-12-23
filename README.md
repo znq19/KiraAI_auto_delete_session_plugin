@@ -155,16 +155,30 @@ A: 摘要是用 LLM 生成的，质量取决于你选的摘要模型。建议用
 
 **Q: 压缩重开后命中缓存会清空吗？**
 
-A: 这正是 ADS 做了很多工作的领域：摘要固定在记忆头部位置恒定 + 时间队尾化修复前缀缓存。sync 模式下重开后第一轮通常就能较完整命中缓存。
+A: 重开本身会改写记忆前缀，所以首轮只能命中 system+tools 等固定前缀，历史部分无法命中（这是任何重开方案都避免不了的）；之后只要摘要头不再变化、新消息只追加在尾部，后续轮次就能命中大部分历史前缀（实测可到 90%+）。若阈值设得过低导致频繁重开、或每轮都改写摘要头（后台摘要补写/合并替换），缓存会被反复打断——此时应调高 max_tokens / 调小 keep。
 
 **Q: 为什么 token 估算和实际有差距？**
 
-A: ADS 按 `字符数 / chars_per_token` 估算，只统计会话记忆（不含 system prompt 与工具定义）。默认 2.0 表示 2 字符 ≈ 1 token；实测 cl100k 下纯中文约 0.88 字符/token，所以中文为主建议 1.2–1.5，中英混合 1.8–2.2。分词器不同会有偏差，可按实际 input_tokens 校准。
+A: ADS 按 `字符数 / chars_per_token` 估算，只统计会话记忆（不含 system prompt 与工具定义）。默认 2.0 表示约 2 字符/token；中文为主建议调低（1.2–1.5），英文/代码（含 reasoning）为主建议调高（2.5–3.5），不同模型分词器差异较大，请按实际 input_tokens 校准。
 
 ---
 
 <details>
 <summary><strong>更新日志 Changelog</strong></summary>
+
+### 2.1.8
+
+- **并发/竞态修复（2.1.7 之后审计发现）**：
+  - **预热任务谱系校验**：`_continuous_compress_run` 记录 `_reset_gen`，重开/清空后旧任务的 LLM 结果直接丢弃，不再回写过期 `_preheat_pending`（修复「旧预热任务 → 后台合并 → 旧摘要覆盖新摘要」的谱系分叉）；
+  - **收割超时不再摘除运行中任务**，`_continuous_compress_run` / `_schedule_async_summary` 的 finally 改为按身份清理（不再误删后继任务、不重复调度同一 sid 的预热 LLM）；
+  - **async 摘要合并不再持有 per-sid 锁**：LLM 合并移出锁外，锁内只做读头校验 + 写回；并发重开/请求不再被 120s 合并超时阻塞；
+  - **后台替换校验头部**：`_pending_replace` 记录替换前头部（旧 `final`），头部被 async 摘要/KSM/reboot 更新过则放弃替换，不再用旧 base 合并出的版本覆盖新摘要；
+  - **3.0 读-改-写原子化**：`_apply_summary_safe` 在框架 `_write_lock` 内完成「读→头部校验→写」（框架内部接口可用时），消除 `update_memory` 追加回合落在读/写之间被旧快照覆盖的丢轮窗口；不可用时回退原路径；
+  - **摘要未变化不写盘**、**无 dropped 轮次跳过空转重开**（避免每轮无意义改写记忆破坏前缀缓存，调用方标记 still_over 驱动 keep 降级）；
+  - **write_through=False 自删除事件**按删除前记忆指纹识别并忽略，不再把本次重开刚写的累计摘要/后台任务清掉；
+  - **清空/删除会话**时同步清理 `_dynamic_keep_turns` / `_token_still_over` / `_last_reset_time` / `last_check`（防旧降级状态污染同一 sid 的新会话）。
+- **配置/文档**：`chars_per_token` 下限 1 → 0.5（中文 0.9 字符/token 场景可配）；`summarize_mode` 提示词与 2.1.x 实际行为（append 策略未就绪先带旧摘要重开、后台补写）对齐；`rounds`/`either` 模式下 keep 同时钳制到 `rounds_limit - 1`（修复 rounds 触发时 keep 覆盖全部轮次导致空转）。
+- **测试**：集成测试 67 → 79 checks（新增 S21–S29 覆盖上述竞态/阻塞/自删/空转/rounds 钳制场景）；测试桩兼容 KiraAI 3.5.x（`SessionManager` 移除 `initialize()`）。
 
 ### 2.1.7
 

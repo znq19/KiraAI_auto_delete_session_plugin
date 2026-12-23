@@ -15,9 +15,9 @@
         "name": "每 token 字符数",
         "type": "float",
         "default": 2,
-        "minimum": 1,
+        "minimum": 0.5,
         "maximum": 10,
-        "hint": "用字符数 ÷ 此值估算 token。默认 2.0（2 字符≈1 token）；实测纯中文约 0.9 字符/token，中文为主建议 1.2–1.5，中英混合 1.8–2.2。"
+        "hint": "chars_per_token = 字符数 ÷ token 数。默认 2.0（约 2 字符/token）；中文为主可调低（如 1.2–1.5），英文/代码为主可调高（如 2.5–3.5），按实际 input_tokens 校准。"
       },
       "check_interval_seconds": {
         "name": "检查间隔（秒）",
@@ -87,7 +87,7 @@
           "sync",
           "async"
         ],
-        "hint": "off=不摘要；sync=重开前同步生成摘要并写入新会话首部（精度最高，阻塞几秒）；async=先重开不阻塞，摘要后台生成后补写。"
+        "hint": "off=不摘要；sync=重开时优先收割预热摘要，immediate 策略未就绪则同步生成（阻塞几秒）；append_then_merge/append_only 未就绪时先带旧摘要重开、新增量后台补写（见 sync_wait_timeout）；async=先重开不阻塞，摘要后台生成后补写。"
       },
       "summarize_model": {
         "type": "model_select",
