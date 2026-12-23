@@ -54,6 +54,13 @@ async def _sm_count(sess, sid):
     s = await sess.get_session(sid, ensure_session=False)
     return len(s.content) if s else 0
 
+async def _sm_chunks(sess, sid):
+    """双世代读 chunk 列表：2.x read_memory；3.0 get_session().content。"""
+    if hasattr(sess, "read_memory"):
+        return [list(c) for c in (sess.read_memory(sid) or [])]
+    s = await sess.get_session(sid, ensure_session=False)
+    return [list(c) for c in (s.content if s else [])]
+
 
 async def _sm_append(sess, sid, chunk):
     r = sess.update_memory(sid, chunk)
@@ -277,7 +284,8 @@ def main() -> int:
             _svc = DatabaseService(_dbm)
             await _svc.init_tables()  # 建表（含 database_migrations）
             sess = SessionManager(db=_svc, kira_config=cfg, event_bus=None)
-            await sess.initialize()
+            if hasattr(sess, "initialize"):
+                await sess.initialize()
         ctx.session_mgr = sess  # 构造完成后挂回共享 ctx（占位期是 None）
         from core.chat import Session, MessageChain, User
         from core.chat.message_utils import (KiraMessageBatchEvent, KiraMessageEvent,
@@ -741,6 +749,471 @@ def main() -> int:
         check("S20 新裁剪进入预热", pend20b.get("buf_count") == 1,
               f"buf_count={pend20b.get('buf_count')}")
         await plugin20.terminate()
+
+        # ---- S21 async 摘要合并不持 per-sid 锁（不阻塞并发重开）----
+        sid21 = "test:dm:s21"
+        plugin21 = Plugin(ctx, mk_cfg())
+        await plugin21.initialize()
+        await seed(sid21, 4, "s21")
+        await plugin21._apply_summary_safe(
+            sid21, None, "BASE-HEAD", plugin21._reset_gen.get(sid21, 0),
+            only_if_summary_head=False,
+        )
+        gate21 = asyncio.Event()
+        started21 = asyncio.Event()
+
+        async def _slow_merge21(sid, base, delta):
+            started21.set()
+            await gate21.wait()
+            return "MERGED-HEAD-21"
+
+        plugin21._merge_final = _slow_merge21
+        plugin21._schedule_async_summary(
+            sid21, [{"role": "user", "content": "DROPPED-21"}],
+            gen=plugin21._reset_gen.get(sid21, 0),
+        )
+        await asyncio.wait_for(started21.wait(), 5)
+        check("S21 merge LLM 调用期间不持 per-sid 锁",
+              not plugin21._get_lock(sid21).locked())
+        t21 = plugin21._summary_tasks.get(sid21)
+        gate21.set()
+        await asyncio.wait_for(t21, 5)
+        head21 = ""
+        s21chunks = await _sm_chunks(sess, sid21)
+        if s21chunks and s21chunks[0]:
+            head21 = module.extract_summary_text(str(s21chunks[0][0].get("content", "")))
+        check("S21 锁外合并后摘要正常写回", head21 == "MERGED-HEAD-21", head21)
+        await plugin21.terminate()
+
+        # ---- S22 后台替换校验头部（不覆盖更新后的摘要）----
+        sid22 = "test:dm:s22"
+        plugin22 = Plugin(ctx, mk_cfg())
+        await plugin22.initialize()
+        await seed(sid22, 4, "s22")
+        await plugin22._apply_summary_safe(
+            sid22, None, "NEWER-HEAD", plugin22._reset_gen.get(sid22, 0),
+            only_if_summary_head=False,
+        )
+        plugin22._pending_replace[sid22] = "MERGED-FROM-OLD"
+        plugin22._pending_replace_gen[sid22] = plugin22._reset_gen.get(sid22, 0)
+        plugin22._pending_replace_base[sid22] = "OLD-BASE"
+        await plugin22.post_reply_continuous_compress(
+            types.SimpleNamespace(sid=sid22, event_id="e22")
+        )
+        head22 = ""
+        s22chunks = await _sm_chunks(sess, sid22)
+        if s22chunks and s22chunks[0]:
+            head22 = module.extract_summary_text(str(s22chunks[0][0].get("content", "")))
+        check("S22 头部已更新时拒绝旧谱系替换", head22 == "NEWER-HEAD", head22)
+        await plugin22.terminate()
+
+        # ---- S23 收割超时保留运行中任务（不重复调度）----
+        sid23 = "test:dm:s23"
+        plugin23 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 2, "max_tokens": 999999},
+            section_summary_optimize={"continuous_merge_strategy": "append_then_merge",
+                                      "preheat_summary": True},
+        ))
+        await plugin23.initialize()
+        await seed(sid23, 8, "s23")
+        gate23 = asyncio.Event()
+        started23 = asyncio.Event()
+
+        async def _slow_sum23(sid, msgs, preprocess=None):
+            started23.set()
+            await gate23.wait()
+            return "PRE-23"
+
+        plugin23._summarize_dropped = _slow_sum23
+        plugin23._schedule_continuous_compression(sid23)
+        await asyncio.wait_for(started23.wait(), 5)
+        t23 = plugin23._preheat_tasks.get(sid23)
+        await plugin23._harvest_continuous_compression(sid23, timeout=0.05)
+        check("S23 收割超时后任务仍保留在注册表",
+              plugin23._preheat_tasks.get(sid23) is t23)
+        gate23.set()
+        await asyncio.wait_for(t23, 5)
+        check("S23 任务结束后按身份清理注册表",
+              plugin23._preheat_tasks.get(sid23) is None)
+        await plugin23.terminate()
+
+        # ---- S24 清空/删除会话时清理降级与节流状态 ----
+        sid24 = "test:dm:s24"
+        plugin24 = Plugin(ctx, mk_cfg())
+        await plugin24.initialize()
+        plugin24._dynamic_keep_turns[sid24] = 1
+        plugin24._token_still_over[sid24] = True
+        plugin24._last_reset_time[sid24] = 123.0
+        plugin24.last_check[sid24] = 123.0
+        plugin24._forget_session(sid24)
+        check("S24 _forget_session 清理降级/超限/节流状态",
+              sid24 not in plugin24._dynamic_keep_turns
+              and sid24 not in plugin24._token_still_over
+              and sid24 not in plugin24._last_reset_time
+              and sid24 not in plugin24.last_check)
+        await plugin24.terminate()
+
+        # ---- S25 write_through=False 自删事件不清理本次重开摘要 ----
+        sid25 = "test:dm:s25"
+        plugin25 = Plugin(ctx, mk_cfg(
+            section_reset={"write_through": False, "trigger_mode": "tokens",
+                           "trigger_rounds": 0, "move_time_to_tail": True},
+        ))
+        await plugin25.initialize()
+        await seed(sid25, 3, "s25")
+        old_chunks25 = await _sm_chunks(sess, sid25)
+        plugin25._summary_store.set(sid25, "KEEP-S25")
+        await plugin25._write_back(sid25, [[{"role": "user", "content": "NEW-S25"}]])
+        class _DelEv25:
+            payload = {"session": sid25, "old_memory": old_chunks25}
+        await plugin25._on_session_deleted_event(_DelEv25())
+        check("S25 自删事件被忽略、摘要保留",
+              plugin25._summary_store.get(sid25) == "KEEP-S25",
+              plugin25._summary_store.get(sid25))
+        await plugin25.terminate()
+
+        # ---- S26 无 dropped 时跳过空转重开 ----
+        sid26 = "test:dm:s26"
+        plugin26 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 5, "max_tokens": 999999},
+        ))
+        await plugin26.initialize()
+        await seed(sid26, 2, "s26")
+        before26 = await _sm_chunks(sess, sid26)
+        nf26 = await plugin26._do_reset_with_summary(sid26, 5, reason="test26")
+        after26 = await _sm_chunks(sess, sid26)
+        check("S26 没有可丢弃轮次时跳过空转重开",
+              nf26 is None and before26 == after26)
+        await plugin26.terminate()
+
+        # ---- S27 摘要未变化时不写盘 ----
+        sid27 = "test:dm:s27"
+        plugin27 = Plugin(ctx, mk_cfg())
+        await plugin27.initialize()
+        await seed(sid27, 2, "s27")
+        await plugin27._apply_summary_safe(
+            sid27, None, "SAME-HEAD", plugin27._reset_gen.get(sid27, 0),
+            only_if_summary_head=False,
+        )
+        writes27 = {"n": 0}
+        _orig_write27 = plugin27._sm_write_chunks
+
+        async def _count_write27(sid, chunks):
+            writes27["n"] += 1
+            return await _orig_write27(sid, chunks)
+
+        plugin27._sm_write_chunks = _count_write27
+        applied27, _ = await plugin27._apply_summary_safe(
+            sid27, "SAME-HEAD", "SAME-HEAD", plugin27._reset_gen.get(sid27, 0),
+            only_if_summary_head=False,
+        )
+        check("S27 摘要文本未变时跳过写盘",
+              applied27 and writes27["n"] == 0, f"writes={writes27['n']}")
+        await plugin27.terminate()
+
+        # ---- S28 3.0 锁内读改写：并发 append 不丢回合 ----
+        if hasattr(sess, "db") and sess.db is not None:
+            sid28 = "test:dm:s28"
+            plugin28 = Plugin(ctx, mk_cfg())
+            await plugin28.initialize()
+            await seed(sid28, 3, "s28")
+            orig_get_row = sess.db.get_chat_session
+            gate28 = asyncio.Event()
+            started28 = asyncio.Event()
+            first28 = {"v": True}
+
+            async def _slow_get_row(session, **kw):
+                res = await orig_get_row(session, **kw)
+                if session == sid28 and first28["v"]:
+                    first28["v"] = False
+                    started28.set()
+                    await gate28.wait()
+                return res
+
+            sess.db.get_chat_session = _slow_get_row
+            t_apply28 = asyncio.create_task(plugin28._apply_summary_safe(
+                sid28, None, "HEAD-28", plugin28._reset_gen.get(sid28, 0),
+                only_if_summary_head=False,
+            ))
+            await asyncio.wait_for(started28.wait(), 5)
+            t_append28 = asyncio.create_task(sess.update_memory(
+                sid28,
+                [{"role": "user", "content": "MEANWHILE-Q"},
+                 {"role": "assistant", "content": "MEANWHILE-A"}],
+            ))
+            await asyncio.sleep(0.05)
+            gate28.set()
+            applied28, _ = await asyncio.wait_for(t_apply28, 5)
+            await asyncio.wait_for(t_append28, 5)
+            sess.db.get_chat_session = orig_get_row
+            rec28 = await sess.get_session(sid28, ensure_session=False)
+            flat28 = rec28.flatten_content() if rec28 else []
+            kept28 = any("MEANWHILE-Q" in str(m.get("content", "")) for m in flat28)
+            check("S28 锁内读改写不丢失并发追加的回合",
+                  applied28 and kept28, f"applied={applied28} kept={kept28}")
+            await plugin28.terminate()
+
+        # ---- S29 rounds 触发模式下 keep 同时钳制到 rounds_limit - 1 ----
+        plugin29 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 5, "max_tokens": 999999},
+            section_reset={"write_through": True, "trigger_mode": "rounds",
+                           "trigger_rounds": 3, "move_time_to_tail": True},
+        ))
+        check("S29 rounds 模式 keep 钳制到 rounds_limit-1",
+              plugin29._clamped_keep(5) == 2, f"keep={plugin29._clamped_keep(5)}")
+        plugin29b = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 5, "max_tokens": 999999},
+            section_reset={"write_through": True, "trigger_mode": "tokens",
+                           "trigger_rounds": 3, "move_time_to_tail": True},
+        ))
+        check("S29 tokens 模式不受 rounds 钳制",
+              plugin29b._clamped_keep(5) == 5, f"keep={plugin29b._clamped_keep(5)}")
+
+        # ---- S30 空转跳过不污染谱系 + tokens 模式 rounds==1 两周期收敛 ----
+        sid30 = "test:dm:s30"
+        plugin30 = Plugin(ctx, mk_cfg(
+            section_basic={"max_tokens": 1, "chars_per_token": 2.0,
+                           "check_interval_seconds": 0, "keep_recent_turns": 3},
+        ))
+        await plugin30.initialize()
+        await seed(sid30, 1, "z")
+        ev30 = KiraMessageBatchEvent(message_types=["dm"], timestamp=0,
+                                     session=Session(adapter_name="test", session_type="dm", session_id="s30"))
+
+        async def _turn30():
+            req30 = LR(messages=await _sm_flat(sess, sid30))
+            plugin30.last_check.clear()
+            await plugin30.maybe_reset_session(ev30, req30)
+
+        g0 = plugin30._reset_gen.get(sid30, 0)
+        await _turn30()
+        check("S30 无 dropped 跳过且不递增谱系",
+              plugin30._reset_gen.get(sid30, 0) == g0,
+              plugin30._reset_gen.get(sid30, 0))
+        check("S30 跳过时标记仍超预算",
+              plugin30._token_still_over.get(sid30) is True)
+        await _turn30()
+        check("S30 rounds==1 降级 keep 到 1",
+              plugin30._dynamic_keep_turns.get(sid30) == 1,
+              plugin30._dynamic_keep_turns.get(sid30))
+        await _turn30()
+        check("S30 keep=1 且仅 1 轮时收尾不再触发",
+              plugin30._token_still_over.get(sid30) is False,
+              plugin30._token_still_over.get(sid30))
+        await plugin30.terminate()
+
+        # ---- S31 命令 /resum 无可压缩轮次回 empty 文案；手动不套 rounds 上限 ----
+        sid31 = "test:dm:s31"
+        plugin31 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 6, "max_tokens": 999999},
+            section_reset={"write_through": True, "trigger_mode": "rounds",
+                           "trigger_rounds": 5, "move_time_to_tail": True},
+            section_summary_optimize={"continuous_merge_strategy": "immediate",
+                                      "preheat_summary": False},
+        ))
+        await plugin31.initialize()
+        await seed(sid31, 1, "m")
+        await plugin31._apply_summary_safe(
+            sid31, None, "S31-HEAD", plugin31._reset_gen.get(sid31, 0),
+            only_if_summary_head=False,
+        )
+        msg31 = KiraIMMessage(message_id="m31", self_id="bot",
+                              chain=MessageChain([Text("/resum")]), timestamp=0,
+                              sender=User(user_id="31", nickname="t"))
+        ev31 = KiraMessageEvent(message_types=["dm"], timestamp=0, message=msg31,
+                                adapter=AdapterInfo(enabled=True, adapter_id="a",
+                                                    name="test", platform="t"))
+        ev31.session = Session(adapter_name="test", session_type="dm", session_id="s31")
+        mp.sent.clear()
+        await plugin31.on_im_message_reset_command(ev31)
+        reply31 = str(mp.sent[-1][1].message_list[0].text) if mp.sent else ""
+        check("S31 无可压缩轮次不报内部错误",
+              "失败" not in reply31 and "没有可压缩" in reply31, reply31[:60])
+        check("S31 手动 _clamped_keep 不套 rounds 上限",
+              plugin31._clamped_keep(6, apply_rounds_cap=False) == 6
+              and plugin31._clamped_keep(6) == 4,
+              f"manual={plugin31._clamped_keep(6, apply_rounds_cap=False)} auto={plugin31._clamped_keep(6)}")
+        await plugin31.terminate()
+
+        # ---- S32 CCS 冲突探测：目录 manifest 扫描（加载顺序无关）----
+        spec32 = importlib.util.spec_from_file_location("ads_compat_t", PLUGIN_DIR / "compat.py")
+        ads_compat = importlib.util.module_from_spec(spec32)
+        spec32.loader.exec_module(ads_compat)
+        fp32 = data_dir / "fake_plugins_s32"
+        d32 = fp32 / "ccsdir"
+        d32.mkdir(parents=True, exist_ok=True)
+        (d32 / "manifest.json").write_text(
+            json.dumps({"plugin_id": "KiraAI-ContextCondensation"}), encoding="utf-8")
+
+        class _FakePM32:
+            plugin_dir = fp32
+            plugin_instances = {}
+            def has_plugin(self, pid):
+                return False
+
+        check("S32 compat 目录扫描找到未加载 CCS",
+              ads_compat.find_ccs_plugin_id(_FakePM32()) == "KiraAI-ContextCondensation")
+        check("S32 compat 空 plugin_dir 不扫 CWD",
+              ads_compat.find_ccs_plugin_id(types.SimpleNamespace(plugin_dir="", has_plugin=lambda p: False, is_plugin_enabled=lambda p: True)) is None)
+        # 加强：CWD 换成含 CCS manifest 的目录，空 plugin_dir 仍必须返回 None
+        import os as _os
+        cwd_old = _os.getcwd()
+        fake_cwd = data_dir / "fake_cwd_s32"
+        (fake_cwd / "ccs_in_cwd").mkdir(parents=True, exist_ok=True)
+        (fake_cwd / "ccs_in_cwd" / "manifest.json").write_text(
+            json.dumps({"plugin_id": "KiraAI-ContextCondensation"}), encoding="utf-8")
+        try:
+            _os.chdir(fake_cwd)
+            check("S32 空 plugin_dir 不误扫当前工作目录 manifest",
+                  ads_compat.find_ccs_plugin_id(types.SimpleNamespace(
+                      plugin_dir="", has_plugin=lambda p: False,
+                      is_plugin_enabled=lambda p: True)) is None)
+        finally:
+            _os.chdir(cwd_old)
+
+        # ---- S33 旧扁平配置：框架预填 section 默认值后旧值仍生效 ----
+        legacy_cfg33 = {
+            "section_basic": {"max_tokens": 10000, "chars_per_token": 2.0,
+                              "check_interval_seconds": 60, "keep_recent_turns": 5},
+            "section_reset": {"write_through": True, "trigger_mode": "tokens",
+                              "trigger_rounds": 0, "move_time_to_tail": True},
+            "max_tokens": 20000, "chars_per_token": 1.5, "check_interval_seconds": 30,
+            "keep_recent_turns": 8, "write_through": False, "trigger_mode": "rounds",
+            "trigger_rounds": 20, "move_time_to_tail": False,
+        }
+        plugin33 = Plugin(ctx, legacy_cfg33)
+        check("S33 旧扁平配置在框架预填 section 默认值后仍生效",
+              plugin33.max_tokens == 20000
+              and abs(plugin33.chars_per_token - 1.5) < 1e-9
+              and plugin33.check_interval == 30
+              and plugin33.keep_recent_turns == 8
+              and plugin33.write_through is False
+              and plugin33.trigger_mode == "rounds"
+              and plugin33.trigger_rounds == 20
+              and plugin33.move_time_to_tail is False,
+              f"{plugin33.max_tokens}/{plugin33.chars_per_token}/{plugin33.check_interval}/{plugin33.keep_recent_turns}")
+        # S33b：initialize 一次性迁移旧键到 section 并回写，之后用户改回默认值生效
+        import copy as _copy
+        mig_cfg = _copy.deepcopy(legacy_cfg33)
+        plugin33b = Plugin(ctx, mig_cfg)
+        await plugin33b.initialize()
+        check("S33b initialize 迁移旧扁平键到 section",
+              all(k not in mig_cfg for k in ("max_tokens", "keep_recent_turns", "write_through"))
+              and mig_cfg["section_basic"]["max_tokens"] == 20000
+              and mig_cfg["section_basic"]["keep_recent_turns"] == 8
+              and mig_cfg["section_reset"]["write_through"] is False,
+              str({k: mig_cfg.get(k) for k in ("max_tokens", "write_through")}))
+        after_cfg = _copy.deepcopy(mig_cfg)
+        after_cfg["section_basic"]["max_tokens"] = 10000
+        after_cfg["section_basic"]["keep_recent_turns"] = 5
+        plugin33c = Plugin(ctx, after_cfg)
+        check("S33b 迁移后用户改回默认值生效（旧键不再压 section）",
+              plugin33c.max_tokens == 10000 and plugin33c.keep_recent_turns == 5,
+              f"{plugin33c.max_tokens}/{plugin33c.keep_recent_turns}")
+        await plugin33b.terminate()
+        # S33c：section 已是用户自定义非默认值时，迁移只移除旧键，不覆盖新值
+        keep_cfg = _copy.deepcopy(legacy_cfg33)
+        keep_cfg["section_basic"]["max_tokens"] = 30000
+        plugin33d = Plugin(ctx, keep_cfg)
+        await plugin33d.initialize()
+        check("S33c 迁移不覆盖 section 非默认自定义值",
+              "max_tokens" not in keep_cfg
+              and keep_cfg["section_basic"]["max_tokens"] == 30000
+              and plugin33d.max_tokens == 30000,
+              f"{plugin33d.max_tokens}/{keep_cfg['section_basic'].get('max_tokens')}")
+        await plugin33d.terminate()
+        # S33d：section 显式 null 不崩（回落默认/旧值）
+        null_cfg = _copy.deepcopy(legacy_cfg33)
+        null_cfg["section_basic"]["max_tokens"] = None
+        plugin33e = Plugin(ctx, null_cfg)
+        check("S33d section 显式 null 回落旧值/默认值",
+              plugin33e.max_tokens == 20000, plugin33e.max_tokens)
+        # S34：摘要 store 容量上限（>500 条按 updated_at 裁剪）
+        import sys as _sys2
+        ssum = _sys2.modules.get("plugins.ads_tests.summarizer") or _sys2.modules.get("summarizer")
+        if ssum is None:
+            sp = importlib.util.spec_from_file_location("ads_sum_t", PLUGIN_DIR / "summarizer.py")
+            ssum = importlib.util.module_from_spec(sp)
+            sp.loader.exec_module(ssum)
+        st_path = data_dir / "store_prune.json"
+        st = ssum.CumulativeSummaryStore(st_path)
+        st.load()
+        for i in range(520):
+            st.set(f"s{i}", "x")
+        st.save()
+        st2 = ssum.CumulativeSummaryStore(st_path)
+        st2.load()
+        check("S34 摘要 store 超过 500 条自动裁剪", len(st2._data) <= 500,
+              len(st2._data))
+        # S35：多个自删指纹逐个消费，外部删除仍清空
+        import time as _time2
+        plugin35 = Plugin(ctx, legacy_cfg33)
+        sid35 = "test:dm:s35"
+        flatA = [{"role": "user", "content": "A"}]
+        flatB = [{"role": "user", "content": "B"}]
+        plugin35._own_deletes[sid35] = [
+            [plugin35._flat_fp(flatA), _time2.time()],
+            [plugin35._flat_fp(flatB), _time2.time()],
+        ]
+        await plugin35._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid35, "old_memory": [[flatA[0]]]}))
+        check("S35 第一个自删事件只消费对应指纹",
+              len(plugin35._own_deletes.get(sid35, [])) == 1,
+              plugin35._own_deletes.get(sid35))
+        await plugin35._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid35, "old_memory": [[flatB[0]]]}))
+        check("S35 第二个自删事件消费后清理记录", sid35 not in plugin35._own_deletes)
+        g35 = plugin35._reset_gen.get(sid35, 0)
+        await plugin35._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid35, "old_memory": [[{"role": "user", "content": "EXT"}]]}))
+        check("S35 外部删除仍触发清理/谱系递增",
+              plugin35._reset_gen.get(sid35, 0) == g35 + 1,
+              plugin35._reset_gen.get(sid35, 0))
+
+        # S36：store 同秒更新键裁剪存活 & reload 后顺序不反转
+        _real_time = _time2.time
+        _time2.time = lambda: 1800000000.0
+        try:
+            st36_path = data_dir / "store_prune_tie.json"
+            st36 = ssum.CumulativeSummaryStore(st36_path)
+            st36.load()
+            for i in range(500):
+                st36.set(f"k{i:03d}", f"S{i}")
+            st36.set("k000", "UPDATED")
+            st36.set("k500", "NEW")
+            st36.save()
+            ok36 = (st36.get("k000") == "UPDATED" and st36.get("k500") == "NEW"
+                    and len(st36._data) == 500)
+            st36b = ssum.CumulativeSummaryStore(st36_path)
+            st36b.load()
+            st36b.set("k501", "NEWER")
+            st36b.save()
+            ok36b = (st36b.get("k000") == "UPDATED" and st36b.get("k500") == "NEW"
+                     and st36b.get("k501") == "NEWER")
+        finally:
+            _time2.time = _real_time
+        check("S36 store 同秒裁剪保留刚更新键", ok36, (st36.get("k000"), len(st36._data)))
+        check("S36b store reload 后同秒裁剪顺序不反转", ok36b,
+              (st36b.get("k000"), st36b.get("k500"), st36b.get("k501")))
+        # S37：布尔配置显式 null 回落默认 True
+        plugin37 = Plugin(ctx, mk_cfg(
+            section_summary_cumulative={"cumulative_summary": None},
+            section_summary_preprocess={"preprocess_tool_results": None},
+            section_summary_optimize={"preheat_summary": None, "replace_concat_after_merge": None},
+        ))
+        check("S37 布尔配置 null 回落默认",
+              plugin37.cumulative_summary is True and plugin37.preprocess_tool_results is True
+              and plugin37.preheat_summary is True and plugin37.replace_concat_after_merge is True)
+        # S38：畸形自删条目不抛异常且按外部删除清理
+        plugin38 = Plugin(ctx, legacy_cfg33)
+        sid38 = "test:dm:s38"
+        plugin38._own_deletes[sid38] = [[plugin38._flat_fp(flatA), "bad"], None,
+                                        [plugin38._flat_fp(flatB), True]]
+        g38 = plugin38._reset_gen.get(sid38, 0)
+        await plugin38._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid38, "old_memory": [[flatA[0]]]}))
+        check("S38 畸形自删条目安全降级为外部删除",
+              plugin38._reset_gen.get(sid38, 0) == g38 + 1)
 
     asyncio.run(main_run())
 
