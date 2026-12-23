@@ -35,3 +35,4 @@ KIRA_FRAMEWORK_PATH=/path/to/KiraAI python tests/run_tests.py
 | 事件清理 | 真实 `EventBus`：清空/删除会话时累计摘要与暂存被同步丢弃；非空写入不受影响；`terminate` 后订阅干净 |
 | 生命周期 | `initialize` 后 SessionManager 就绪；重复初始化/终止无残留 |
 | 预处理并发 | 超长工具结果/图片描述有界并发（≤3）处理：保序、失败回落原文、调用次数不变、零待处理走快路径 |
+| 2.1.8 并发/缓存 | async 合并不持 per-sid 锁；后台替换校验头部；收割超时不摘运行中任务；`_forget_session` 清理降级/节流状态；write_through=False 自删事件忽略；无 dropped 跳过空转重开；摘要未变不写盘；3.0 锁内读改写不丢并发 append；rounds 模式 keep 钳制到 `rounds_limit-1` |

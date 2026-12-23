@@ -54,6 +54,13 @@ async def _sm_count(sess, sid):
     s = await sess.get_session(sid, ensure_session=False)
     return len(s.content) if s else 0
 
+async def _sm_chunks(sess, sid):
+    """双世代读 chunk 列表：2.x read_memory；3.0 get_session().content。"""
+    if hasattr(sess, "read_memory"):
+        return [list(c) for c in (sess.read_memory(sid) or [])]
+    s = await sess.get_session(sid, ensure_session=False)
+    return [list(c) for c in (s.content if s else [])]
+
 
 async def _sm_append(sess, sid, chunk):
     r = sess.update_memory(sid, chunk)
@@ -772,9 +779,9 @@ def main() -> int:
         gate21.set()
         await asyncio.wait_for(t21, 5)
         head21 = ""
-        s21rec = await sess.get_session(sid21, ensure_session=False)
-        if s21rec and s21rec.content and s21rec.content[0]:
-            head21 = module.extract_summary_text(str(s21rec.content[0][0].get("content", "")))
+        s21chunks = await _sm_chunks(sess, sid21)
+        if s21chunks and s21chunks[0]:
+            head21 = module.extract_summary_text(str(s21chunks[0][0].get("content", "")))
         check("S21 锁外合并后摘要正常写回", head21 == "MERGED-HEAD-21", head21)
         await plugin21.terminate()
 
@@ -794,9 +801,9 @@ def main() -> int:
             types.SimpleNamespace(sid=sid22, event_id="e22")
         )
         head22 = ""
-        s22rec = await sess.get_session(sid22, ensure_session=False)
-        if s22rec and s22rec.content and s22rec.content[0]:
-            head22 = module.extract_summary_text(str(s22rec.content[0][0].get("content", "")))
+        s22chunks = await _sm_chunks(sess, sid22)
+        if s22chunks and s22chunks[0]:
+            head22 = module.extract_summary_text(str(s22chunks[0][0].get("content", "")))
         check("S22 头部已更新时拒绝旧谱系替换", head22 == "NEWER-HEAD", head22)
         await plugin22.terminate()
 
@@ -854,8 +861,7 @@ def main() -> int:
         ))
         await plugin25.initialize()
         await seed(sid25, 3, "s25")
-        rec25 = await sess.get_session(sid25, ensure_session=False)
-        old_chunks25 = [list(c) for c in (rec25.content if rec25 else [])]
+        old_chunks25 = await _sm_chunks(sess, sid25)
         plugin25._summary_store.set(sid25, "KEEP-S25")
         await plugin25._write_back(sid25, [[{"role": "user", "content": "NEW-S25"}]])
         class _DelEv25:
@@ -873,9 +879,9 @@ def main() -> int:
         ))
         await plugin26.initialize()
         await seed(sid26, 2, "s26")
-        before26 = (await sess.get_session(sid26, ensure_session=False)).content
+        before26 = await _sm_chunks(sess, sid26)
         nf26 = await plugin26._do_reset_with_summary(sid26, 5, reason="test26")
-        after26 = (await sess.get_session(sid26, ensure_session=False)).content
+        after26 = await _sm_chunks(sess, sid26)
         check("S26 没有可丢弃轮次时跳过空转重开",
               nf26 is None and before26 == after26)
         await plugin26.terminate()
