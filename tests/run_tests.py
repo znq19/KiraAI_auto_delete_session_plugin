@@ -1053,6 +1053,30 @@ def main() -> int:
 
         check("S32 compat 目录扫描找到未加载 CCS",
               ads_compat.find_ccs_plugin_id(_FakePM32()) == "KiraAI-ContextCondensation")
+        check("S32 compat 空 plugin_dir 不扫 CWD",
+              ads_compat.find_ccs_plugin_id(types.SimpleNamespace(plugin_dir="", has_plugin=lambda p: False, is_plugin_enabled=lambda p: True)) is None)
+
+        # ---- S33 旧扁平配置：框架预填 section 默认值后旧值仍生效 ----
+        legacy_cfg33 = {
+            "section_basic": {"max_tokens": 10000, "chars_per_token": 2.0,
+                              "check_interval_seconds": 60, "keep_recent_turns": 5},
+            "section_reset": {"write_through": True, "trigger_mode": "tokens",
+                              "trigger_rounds": 0, "move_time_to_tail": True},
+            "max_tokens": 20000, "chars_per_token": 1.5, "check_interval_seconds": 30,
+            "keep_recent_turns": 8, "write_through": False, "trigger_mode": "rounds",
+            "trigger_rounds": 20, "move_time_to_tail": False,
+        }
+        plugin33 = Plugin(ctx, legacy_cfg33)
+        check("S33 旧扁平配置在框架预填 section 默认值后仍生效",
+              plugin33.max_tokens == 20000
+              and abs(plugin33.chars_per_token - 1.5) < 1e-9
+              and plugin33.check_interval == 30
+              and plugin33.keep_recent_turns == 8
+              and plugin33.write_through is False
+              and plugin33.trigger_mode == "rounds"
+              and plugin33.trigger_rounds == 20
+              and plugin33.move_time_to_tail is False,
+              f"{plugin33.max_tokens}/{plugin33.chars_per_token}/{plugin33.check_interval}/{plugin33.keep_recent_turns}")
 
     asyncio.run(main_run())
 

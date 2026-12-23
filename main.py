@@ -39,25 +39,42 @@ class AutoDeleteSessionPlugin(BasePlugin):
         basic = cfg.get("section_basic", {})
         reset = cfg.get("section_reset", {})
 
-        self.max_tokens = int(basic.get("max_tokens", cfg.get("max_tokens", 10000)))
-        self.chars_per_token = float(basic.get("chars_per_token", cfg.get("chars_per_token", 2.0)))
-        self.check_interval = int(basic.get("check_interval_seconds", cfg.get("check_interval_seconds", 60)))
-        self.keep_recent_turns = int(basic.get("keep_recent_turns", cfg.get("keep_recent_turns", 3)))
+        def _pick(section: dict, key: str, default, framework_default=None):
+            """跨版本配置取值。
+
+            框架（2.x/3.x 的 _ensure_plugin_config）会在插件 init 前把缺失的 section
+            子键填成 schema 默认值；1.x 扁平配置的顶层同名字段会因此被默认值遮住
+            （老的 `cfg.get(key)` 兜底变死代码）。这里改用：section 值仍是框架默认值
+            且顶层旧键仍在 → 用旧值；否则以 section 明确值为准。
+            """
+            fw_def = default if framework_default is None else framework_default
+            if key in section:
+                val = section.get(key)
+                if key in cfg and val == fw_def:
+                    return cfg.get(key)
+                return val
+            return cfg.get(key, default)
+
+        self.max_tokens = int(_pick(basic, "max_tokens", 10000))
+        self.chars_per_token = float(_pick(basic, "chars_per_token", 2.0))
+        self.check_interval = int(_pick(basic, "check_interval_seconds", 60))
+        # 代码兜底 3，但 schema 默认值是 5（框架会先填 5）——旧扁平键存在且值为 5 时用旧值
+        self.keep_recent_turns = int(_pick(basic, "keep_recent_turns", 3, framework_default=5))
 
         # 写穿式重开：不 delete_session，直接 write_memory 覆写（保留会话标题等元信息）
-        self.write_through = bool(reset.get("write_through", cfg.get("write_through", True)))
+        self.write_through = bool(_pick(reset, "write_through", True))
 
         # 触发模式：tokens=估算 token 触发；rounds=对齐框架轮数窗口；either=先到先触发
-        self.trigger_mode = str(reset.get("trigger_mode", cfg.get("trigger_mode", "tokens")) or "tokens").lower()
+        self.trigger_mode = str(_pick(reset, "trigger_mode", "tokens") or "tokens").lower()
         if self.trigger_mode not in ("tokens", "rounds", "either"):
             self.trigger_mode = "tokens"
-        _tr = reset.get("trigger_rounds", cfg.get("trigger_rounds", 0))
+        _tr = _pick(reset, "trigger_rounds", 0)
         self.trigger_rounds = int(_tr if _tr is not None else 0)
         # 缓存修复：保证 time 段离开 system prompt、随当前消息走（框架同款方式），
         # 否则时间每分钟变化会在 system 末尾截断前缀缓存，整段记忆永远不进缓存。
         # 新框架且 dynamic_position=latest_user 时框架自行重定位，插件让位；
         # 旧框架或框架开关关闭时插件复刻框架方式兑底（原对象 + persist=False + reminder 包裹）。
-        self.move_time_to_tail = bool(reset.get("move_time_to_tail", cfg.get("move_time_to_tail", True)))
+        self.move_time_to_tail = bool(_pick(reset, "move_time_to_tail", True))
 
         # 重开前摘要（兼容旧版全部在 section_summarize；新版拆分到多个分组）
         # 新分组优先：optimize > preprocess > cumulative > summarize，
@@ -473,6 +490,23 @@ class AutoDeleteSessionPlugin(BasePlugin):
             t = tasks.pop(sid, None)
             if t is not None and not t.done():
                 t.cancel()
+        # 谱系只增不删会随短命会话缓慢增长：超过上限时清理无在飞任务/未持锁的旧条目
+        if len(self._reset_gen) > 1024:
+            active = (
+                set(self._summary_tasks)
+                | set(self._preheat_tasks)
+                | set(self._background_merge_tasks)
+                | {sid}
+            )
+            for _k in list(self._reset_gen):
+                if len(self._reset_gen) <= 1024:
+                    break
+                if _k in active:
+                    continue
+                _lk = self._locks.get(_k)
+                if _lk is not None and _lk.locked():
+                    continue
+                self._reset_gen.pop(_k, None)
         logger.info(f"会话 {sid} 已被清空/删除，累计摘要与暂存已同步丢弃")
 
     def count_tokens(self, text: Any) -> int:
@@ -526,7 +560,11 @@ class AutoDeleteSessionPlugin(BasePlugin):
         却按 10 触发压缩。这里按版本依次尝试：老属性 → 配置 → 框架自己的取值方法。
         """
         manager = self.session_mgr
-        value = getattr(manager, "max_memory_length", None)  # v2.34.1 及更早
+        try:
+            value = getattr(manager, "max_memory_length", None)  # v2.34.1 及更早
+        except Exception:
+            # 3.5.x 是 property：配置缺键时会在 property 内抛异常，getattr 的 default 接不住
+            value = None
         if value is None:  # v2.34.2+
             try:
                 value = manager.kira_config["bot_config"]["bot"]["max_memory_length"]

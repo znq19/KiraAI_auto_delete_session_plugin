@@ -42,7 +42,10 @@ def find_ccs_plugin_id(plugin_mgr) -> Optional[str]:
                     norm = str(key).lower().replace("-", "").replace("_", "")
                     if "contextcondensation" in norm:
                         return str(key)
-        pdir = Path(getattr(plugin_mgr, "plugin_dir", "") or "")
+        raw_dir = str(getattr(plugin_mgr, "plugin_dir", "") or "").strip()
+        if not raw_dir:
+            return None  # 缺属性时不要退化成 Path("") == CWD 扫描
+        pdir = Path(raw_dir)
         if pdir.is_dir():
             for child in pdir.iterdir():
                 if not child.is_dir():
