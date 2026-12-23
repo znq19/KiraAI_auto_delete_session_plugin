@@ -178,7 +178,8 @@ A: ADS 按 `字符数 / chars_per_token` 估算，只统计会话记忆（不含
   - **write_through=False 自删除事件**按删除前记忆指纹识别并忽略，不再把本次重开刚写的累计摘要/后台任务清掉；
   - **清空/删除会话**时同步清理 `_dynamic_keep_turns` / `_token_still_over` / `_last_reset_time` / `last_check`（防旧降级状态污染同一 sid 的新会话）。
 - **配置/文档**：`chars_per_token` 下限 1 → 0.5（中文 0.9 字符/token 场景可配）；`summarize_mode` 提示词与 2.1.x 实际行为（append 策略未就绪先带旧摘要重开、后台补写）对齐；`rounds`/`either` 模式下 keep 同时钳制到 `rounds_limit - 1`（修复 rounds 触发时 keep 覆盖全部轮次导致空转）。
-- **测试**：集成测试 67 → 79 checks（新增 S21–S29 覆盖上述竞态/阻塞/自删/空转/rounds 钳制场景）；测试桩兼容 KiraAI 3.5.x（`SessionManager` 移除 `initialize()`）。
+- **自查补充修复（2.1.8 复审）**：`tokens` 模式 `rounds==1` 时不再每个检查间隔空转打日志（`still_over` 正确置位，两三轮内收敛到 keep=1 并停）；空转判定前移到取消后台任务/递增谱系之前（不再让在飞摘要任务被无谓作废）；`/resum` 遇到「摘要头 + ≤keep 轮」返回「没有可压缩的历史」而不是「失败：内部错误」；手动 `/resum` 不再套 rounds 触发上限（尊重 `keep_recent_turns`）；`_forget_session` 一并清理 `_own_deletes`。
+- **测试**：集成测试 67 → 85 checks（新增 S21–S31 覆盖上述竞态/阻塞/自删/空转/rounds 钳制/收敛/命令文案场景）；测试桩兼容 KiraAI 3.5.x（`SessionManager` 移除 `initialize()`）与 2.34.8。
 
 ### 2.1.7
 

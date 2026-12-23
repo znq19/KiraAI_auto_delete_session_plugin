@@ -239,6 +239,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self._discard_warned: Dict[str, bool] = {}
         # 重开谱系：后台摘要写回前校验，防止旧任务覆盖新重开
         self._reset_gen: Dict[str, int] = {}
+        # 最近一次 _do_reset_locked 跳过的原因（noop/empty），供命令回复区分"无可压缩"与"失败"
+        self._last_reset_skip: Dict[str, str] = {}
         # post_reply 每回合只做一次 DB 读取 + 汇总
         self._last_post_eid: Dict[str, str] = {}
 
@@ -347,6 +349,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self._discard_pending.clear()
         self._discard_warned.clear()
         self._reset_gen.clear()
+        self._last_reset_skip.clear()
         self._last_post_eid.clear()
         if self._summary_store is not None:
             try:
@@ -454,6 +457,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self._discard_pending.pop(sid, None)
         self._discard_warned.pop(sid, None)
         self._reset_gen.pop(sid, None)
+        self._last_reset_skip.pop(sid, None)
+        self._own_deletes.pop(sid, None)
         self._last_post_eid.pop(sid, None)
         self._dynamic_keep_turns.pop(sid, None)
         self._token_still_over.pop(sid, None)
@@ -547,14 +552,15 @@ class AutoDeleteSessionPlugin(BasePlugin):
             return self.trigger_rounds
         return host
 
-    def _clamped_keep(self, keep_turns: int) -> int:
+    def _clamped_keep(self, keep_turns: int, apply_rounds_cap: bool = True) -> int:
         """keep 必须 < 框架窗口，否则重开后融合头部摘要会被框架原生截断。
 
         rounds / either 模式下还要 < rounds 触发上限，否则触发时保留轮数
         覆盖全部轮次（dropped 为空）⇒ 重开空转，永远压不下来。
+        apply_rounds_cap=False（手动 /resum）时不套 rounds 上限，尊重用户显式保留轮数。
         """
         cap = max(1, self._host_window() - 1)
-        if self.trigger_mode in ("rounds", "either"):
+        if apply_rounds_cap and self.trigger_mode in ("rounds", "either"):
             cap = min(cap, max(1, self._rounds_limit() - 1))
         if keep_turns > cap:
             logger.warning(
@@ -1602,7 +1608,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
     # ── 重开核心 ───────────────────────────────────────────────
 
     async def _do_reset_with_summary(
-        self, sid: str, keep_turns: int, reason: str = "超限"
+        self, sid: str,
+        keep_turns: int,
+        reason: str = "超限",
+        apply_rounds_cap: bool = True,
     ) -> Optional[List[dict]]:
         """摘要+重开（只改磁盘记忆），返回重开后的扁平新历史。
 
@@ -1615,33 +1624,25 @@ class AutoDeleteSessionPlugin(BasePlugin):
             return None
         async with self._get_lock(sid):
             try:
-                return await self._do_reset_locked(sid, keep_turns, reason)
+                return await self._do_reset_locked(
+                    sid, keep_turns, reason, apply_rounds_cap=apply_rounds_cap
+                )
             except Exception:
                 logger.exception(f"重开失败（已保护现场，记忆与请求均未改动） sid={sid}")
                 return None
 
     async def _do_reset_locked(
-        self, sid: str, keep_turns: int, reason: str
+        self, sid: str, keep_turns: int, reason: str, apply_rounds_cap: bool = True
     ) -> Optional[List[dict]]:
         now = time.time()
         last_reset = self._last_reset_time.get(sid, 0)
-
-        # 取消可能仍在运行的旧后台合并任务（避免旧谱系结果晚到污染替换队列）
-        old_bg = self._background_merge_tasks.pop(sid, None)
-        if old_bg is not None and not old_bg.done():
-            old_bg.cancel()
+        self._last_reset_skip.pop(sid, None)
 
         # 钳制：keep 必须 < 框架窗口，否则重开后融合头部摘要会被框架
         # 原生截断（摘要丢失 + 前缀缓存逐轮失效）。与触发模式无关，始终生效。
-        keep_turns = self._clamped_keep(keep_turns)
-
-        logger.warning(f"🚨 {sid} {reason}，触发重开，保留最近 {keep_turns} 轮")
-        if self.enable_summary_logging:
-            logger.info(f"[摘要调试] 摘要模式={self.summarize_mode}, 保留轮数={keep_turns}")
-
-        # 谱系：后台摘要写回前用它判断是否已过期
-        self._reset_gen[sid] = self._reset_gen.get(sid, 0) + 1
-        reset_gen = self._reset_gen[sid]
+        keep_turns = self._clamped_keep(
+            keep_turns, apply_rounds_cap=apply_rounds_cap
+        )
 
         old_flat = await self._sm_read_flat(sid)
         # 框架原生窗口裁掉的旧 chunk：本次一起进摘要（不单独调 LLM）
@@ -1649,6 +1650,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
         logger.info(f"旧历史消息数: {len(old_flat)}，框架裁剪缓冲: {len(overflow)} chunks")
         if not old_flat and not overflow:
             logger.info(f"会话 {sid} 没有可压缩的历史，跳过重开")
+            self._last_reset_skip[sid] = "empty"
             return None
 
         # 1) 剥离头部摘要（摘要不再占保留轮数）
@@ -1656,6 +1658,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
         old_chunks = self._clean_and_chunk(rest)
         if not old_chunks and not overflow:
             logger.info(f"会话 {sid} 未解析出可压缩轮次，跳过重开")
+            self._last_reset_skip[sid] = "empty"
             return None
         new_chunks = self._extract_recent_chunks(old_chunks, keep_turns)
         dropped = self._dropped_flat(old_chunks, keep_turns)
@@ -1679,15 +1682,27 @@ class AutoDeleteSessionPlugin(BasePlugin):
             )
 
         # 没有任何可丢弃轮次（rounds <= keep）且摘要头无需修复：重开只会写回同一份
-        # 记忆（空转重写，破坏前缀缓存）。直接跳过，由调用方标记 still_over 驱动
-        # 下次降级保留轮数。
+        # 记忆（空转重写，破坏前缀缓存）。在取消后台任务/递增谱系**之前**直接跳过，
+        # 不污染在飞的摘要任务；由调用方标记 still_over 驱动下次降级保留轮数。
         if not dropped and not overflow and (
             not base or (head_text or "").strip() == (base or "").strip()
         ):
             logger.info(
                 f"会话 {sid} 没有可压缩轮次（保留轮数={keep_turns}），跳过空转重开"
             )
+            self._last_reset_skip[sid] = "noop"
             return None
+
+        # 真正重开：取消旧后台合并任务（避免旧谱系结果晚到污染替换队列）、递增谱系
+        old_bg = self._background_merge_tasks.pop(sid, None)
+        if old_bg is not None and not old_bg.done():
+            old_bg.cancel()
+        logger.warning(f"🚨 {sid} {reason}，触发重开，保留最近 {keep_turns} 轮")
+        if self.enable_summary_logging:
+            logger.info(f"[摘要调试] 摘要模式={self.summarize_mode}, 保留轮数={keep_turns}")
+        # 谱系：后台摘要写回前用它判断是否已过期
+        self._reset_gen[sid] = self._reset_gen.get(sid, 0) + 1
+        reset_gen = self._reset_gen[sid]
 
         # 3) 持续后台压缩 → 收割；否则 sync 现场生成 delta；async 延后
         # delta_dropped：本次重开后仍需异步补写的范围（收割命中时 = 锚点之后的新增部分）
@@ -1884,21 +1899,27 @@ class AutoDeleteSessionPlugin(BasePlugin):
             await self._reply(sid, self.reset_permission_denied_message)
             return
 
-        keep_turns = self._clamped_keep(self.keep_recent_turns)
+        # 手动命令不套 rounds 上限：用户明确要保留 keep_recent_turns 轮
+        keep_turns = self._clamped_keep(
+            self.keep_recent_turns, apply_rounds_cap=False
+        )
         try:
             # 没有可压缩的历史：给出明确反馈，不写入、不标记重开
             if not (await self._sm_read_flat(sid)):
                 await self._reply(sid, self.reset_empty_message)
                 return
-            # 标记本次手动重开，避免 llm_request 钩子在同一时刻又自动重开
-            self._last_reset_time[sid] = time.time()
             new_flat = await self._do_reset_with_summary(
-                sid, keep_turns, reason=f"压缩重开命令 [{text}]"
+                sid, keep_turns,
+                reason=f"压缩重开命令 [{text}]",
+                apply_rounds_cap=False,
             )
             if new_flat is None:
-                await self._reply(
-                    sid, self.reset_error_message.format(error="内部错误（详见日志）")
-                )
+                if self._last_reset_skip.get(sid) in ("noop", "empty"):
+                    await self._reply(sid, self.reset_empty_message)
+                else:
+                    await self._reply(
+                        sid, self.reset_error_message.format(error="内部错误（详见日志）")
+                    )
                 return
             # 手动重开后同样记录是否仍超预算（驱动后续自动降级）
             est = 0
@@ -2085,7 +2106,7 @@ class AutoDeleteSessionPlugin(BasePlugin):
                         logger.warning(
                             f"重开后估算 token={est} 仍超 {self.max_tokens}，下次触发将降级保留轮数"
                         )
-                elif tokens_over and rounds > 1:
+                elif tokens_over:
                     # 空转重开被跳过（rounds <= keep，没有可丢弃轮次）：标记仍超预算，
                     # 下次检查按既有降级逻辑减半 keep（避免无意义改写破坏前缀缓存）。
                     self._token_still_over[sid] = True

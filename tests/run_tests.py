@@ -969,6 +969,72 @@ def main() -> int:
         check("S29 tokens 模式不受 rounds 钳制",
               plugin29b._clamped_keep(5) == 5, f"keep={plugin29b._clamped_keep(5)}")
 
+        # ---- S30 空转跳过不污染谱系 + tokens 模式 rounds==1 两周期收敛 ----
+        sid30 = "test:dm:s30"
+        plugin30 = Plugin(ctx, mk_cfg(
+            section_basic={"max_tokens": 1, "chars_per_token": 2.0,
+                           "check_interval_seconds": 0, "keep_recent_turns": 3},
+        ))
+        await plugin30.initialize()
+        await seed(sid30, 1, "z")
+        ev30 = KiraMessageBatchEvent(message_types=["dm"], timestamp=0,
+                                     session=Session(adapter_name="test", session_type="dm", session_id="s30"))
+
+        async def _turn30():
+            req30 = LR(messages=await _sm_flat(sess, sid30))
+            plugin30.last_check.clear()
+            await plugin30.maybe_reset_session(ev30, req30)
+
+        g0 = plugin30._reset_gen.get(sid30, 0)
+        await _turn30()
+        check("S30 无 dropped 跳过且不递增谱系",
+              plugin30._reset_gen.get(sid30, 0) == g0,
+              plugin30._reset_gen.get(sid30, 0))
+        check("S30 跳过时标记仍超预算",
+              plugin30._token_still_over.get(sid30) is True)
+        await _turn30()
+        check("S30 rounds==1 降级 keep 到 1",
+              plugin30._dynamic_keep_turns.get(sid30) == 1,
+              plugin30._dynamic_keep_turns.get(sid30))
+        await _turn30()
+        check("S30 keep=1 且仅 1 轮时收尾不再触发",
+              plugin30._token_still_over.get(sid30) is False,
+              plugin30._token_still_over.get(sid30))
+        await plugin30.terminate()
+
+        # ---- S31 命令 /resum 无可压缩轮次回 empty 文案；手动不套 rounds 上限 ----
+        sid31 = "test:dm:s31"
+        plugin31 = Plugin(ctx, mk_cfg(
+            section_basic={"keep_recent_turns": 6, "max_tokens": 999999},
+            section_reset={"write_through": True, "trigger_mode": "rounds",
+                           "trigger_rounds": 5, "move_time_to_tail": True},
+            section_summary_optimize={"continuous_merge_strategy": "immediate",
+                                      "preheat_summary": False},
+        ))
+        await plugin31.initialize()
+        await seed(sid31, 1, "m")
+        await plugin31._apply_summary_safe(
+            sid31, None, "S31-HEAD", plugin31._reset_gen.get(sid31, 0),
+            only_if_summary_head=False,
+        )
+        msg31 = KiraIMMessage(message_id="m31", self_id="bot",
+                              chain=MessageChain([Text("/resum")]), timestamp=0,
+                              sender=User(user_id="31", nickname="t"))
+        ev31 = KiraMessageEvent(message_types=["dm"], timestamp=0, message=msg31,
+                                adapter=AdapterInfo(enabled=True, adapter_id="a",
+                                                    name="test", platform="t"))
+        ev31.session = Session(adapter_name="test", session_type="dm", session_id="s31")
+        mp.sent.clear()
+        await plugin31.on_im_message_reset_command(ev31)
+        reply31 = str(mp.sent[-1][1].message_list[0].text) if mp.sent else ""
+        check("S31 无可压缩轮次不报内部错误",
+              "失败" not in reply31 and "没有可压缩" in reply31, reply31[:60])
+        check("S31 手动 _clamped_keep 不套 rounds 上限",
+              plugin31._clamped_keep(6, apply_rounds_cap=False) == 6
+              and plugin31._clamped_keep(6) == 4,
+              f"manual={plugin31._clamped_keep(6, apply_rounds_cap=False)} auto={plugin31._clamped_keep(6)}")
+        await plugin31.terminate()
+
     asyncio.run(main_run())
 
     failed = [c for c in CHECKS if not c[1]]
