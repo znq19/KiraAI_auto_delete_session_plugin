@@ -50,6 +50,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
             fw_def = default if framework_default is None else framework_default
             if key in section:
                 val = section.get(key)
+                if val is None:
+                    val = fw_def
                 legacy = cfg.get(key)
                 # 旧键为 null 或 section 已写非默认值 → 以 section 为准
                 if legacy is not None and key in cfg and val == fw_def:
@@ -249,7 +251,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
         # 替换前记忆中应存在的摘要头（旧 final）：头部被别的写者换掉时拒绝覆盖
         self._pending_replace_base: Dict[str, str] = {}
         # write_through=False 自己 delete_session 触发的事件指纹（忽略自删事件）
-        self._own_deletes: Dict[str, tuple] = {}
+        # sid -> [[fp, ts], ...]：保留多次快速重开的自删记录，避免旧事件误吞新记录
+        self._own_deletes: Dict[str, list] = {}
         # 框架原生窗口裁掉的旧 chunk（只缓冲，不单独调 LLM；重开/预热时并入摘要）
         self._discard_pending: Dict[str, List[List[dict]]] = {}
         # 缓冲上限（内部常量，不是用户配置）：防止阈值/窗口长期不匹配时无限增长
@@ -459,16 +462,29 @@ class AutoDeleteSessionPlugin(BasePlugin):
         sid = payload.get("session")
         if not sid:
             return
-        own_fp = self._own_deletes.pop(sid, None)
-        if own_fp:
-            fp, ts = own_fp if isinstance(own_fp, tuple) else (own_fp, 0.0)
-            old_flat = [
-                m for c in (payload.get("old_memory") or []) if isinstance(c, list)
-                for m in c
-            ]
-            if self._flat_fp(old_flat) == fp and (ts == 0.0 or time.time() - ts < 60.0):
-                logger.info(f"会话 {sid} 的自删除事件（write_through=False 重建）已忽略")
-                return
+        own_list = self._own_deletes.get(sid)
+        if own_list:
+            now = time.time()
+            own_list[:] = [e for e in own_list
+                           if isinstance(e, (list, tuple)) and len(e) >= 2
+                           and (e[1] == 0.0 or now - e[1] < 60.0)]
+            if own_list:
+                old_flat = [
+                    m for c in (payload.get("old_memory") or []) if isinstance(c, list)
+                    for m in c
+                ]
+                fp_event = self._flat_fp(old_flat)
+                for i, e in enumerate(own_list):
+                    if e[0] == fp_event:
+                        own_list.pop(i)
+                        if not own_list:
+                            self._own_deletes.pop(sid, None)
+                        logger.info(f"会话 {sid} 的自删除事件（write_through=False 重建）已忽略")
+                        return
+                # 都不是自删指纹 → 真正的用户删除：清掉残留记录后按删除处理
+                self._own_deletes.pop(sid, None)
+            else:
+                self._own_deletes.pop(sid, None)
         self._forget_session(sid)
 
     @staticmethod
@@ -1235,11 +1251,16 @@ class AutoDeleteSessionPlugin(BasePlugin):
         # write_through=False：删除前记录当前记忆指纹，用于忽略这次自删事件
         try:
             now_ts = time.time()
-            for _k in [k for k, v in self._own_deletes.items()
-                       if isinstance(v, tuple) and now_ts - v[1] > 60.0]:
-                self._own_deletes.pop(_k, None)
+            for _k in list(self._own_deletes):
+                lst = self._own_deletes.get(_k) or []
+                lst = [e for e in lst if isinstance(e, (list, tuple)) and len(e) >= 2
+                       and now_ts - e[1] <= 60.0]
+                if lst:
+                    self._own_deletes[_k] = lst
+                else:
+                    self._own_deletes.pop(_k, None)
             old_flat = await self._sm_read_flat(sid)
-            self._own_deletes[sid] = (self._flat_fp(old_flat), now_ts)
+            self._own_deletes.setdefault(sid, []).append([self._flat_fp(old_flat), now_ts])
         except Exception:
             pass
         res = sm.delete_session(sid)
@@ -1612,6 +1633,16 @@ class AutoDeleteSessionPlugin(BasePlugin):
                     if self.enable_summary_logging:
                         logger.info(f"[摘要调试] [持续压缩] {sid} 谱系已变更，不写入 pending")
                     return
+                if len(self._preheat_pending) > 256 and sid not in self._preheat_pending:
+                    for _k in list(self._preheat_pending):
+                        if len(self._preheat_pending) <= 256:
+                            break
+                        if _k == sid:
+                            continue
+                        _t = self._preheat_tasks.get(_k)
+                        if _t is not None and not _t.done():
+                            continue
+                        self._preheat_pending.pop(_k, None)
                 self._preheat_pending[sid] = {
                     "fp": fp,
                     "final": final,

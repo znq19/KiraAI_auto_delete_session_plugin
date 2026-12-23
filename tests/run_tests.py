@@ -1122,6 +1122,29 @@ def main() -> int:
               and plugin33d.max_tokens == 30000,
               f"{plugin33d.max_tokens}/{keep_cfg['section_basic'].get('max_tokens')}")
         await plugin33d.terminate()
+        # S33d：section 显式 null 不崩（回落默认/旧值）
+        null_cfg = _copy.deepcopy(legacy_cfg33)
+        null_cfg["section_basic"]["max_tokens"] = None
+        plugin33e = Plugin(ctx, null_cfg)
+        check("S33d section 显式 null 回落旧值/默认值",
+              plugin33e.max_tokens == 20000, plugin33e.max_tokens)
+        # S34：摘要 store 容量上限（>500 条按 updated_at 裁剪）
+        import sys as _sys2
+        ssum = _sys2.modules.get("plugins.ads_tests.summarizer") or _sys2.modules.get("summarizer")
+        if ssum is None:
+            sp = importlib.util.spec_from_file_location("ads_sum_t", PLUGIN_DIR / "summarizer.py")
+            ssum = importlib.util.module_from_spec(sp)
+            sp.loader.exec_module(ssum)
+        st_path = data_dir / "store_prune.json"
+        st = ssum.CumulativeSummaryStore(st_path)
+        st.load()
+        for i in range(520):
+            st.set(f"s{i}", "x")
+        st.save()
+        st2 = ssum.CumulativeSummaryStore(st_path)
+        st2.load()
+        check("S34 摘要 store 超过 500 条自动裁剪", len(st2._data) <= 500,
+              len(st2._data))
 
     asyncio.run(main_run())
 
