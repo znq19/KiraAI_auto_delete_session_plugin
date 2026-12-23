@@ -456,7 +456,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self._pending_replace_base.pop(sid, None)
         self._discard_pending.pop(sid, None)
         self._discard_warned.pop(sid, None)
-        self._reset_gen.pop(sid, None)
+        # 谱系递增而不是删除：避免清空时在飞的旧任务 gen=0 又“匹配”上重置后的 0
+        self._reset_gen[sid] = self._reset_gen.get(sid, 0) + 1
         self._last_reset_skip.pop(sid, None)
         self._own_deletes.pop(sid, None)
         self._last_post_eid.pop(sid, None)
@@ -464,6 +465,10 @@ class AutoDeleteSessionPlugin(BasePlugin):
         self._token_still_over.pop(sid, None)
         self._last_reset_time.pop(sid, None)
         self.last_check.pop(sid, None)
+        # 会话已删除：未被持有的 per-sid 锁一并释放（被持有的留给持有者用完）
+        lk = self._locks.get(sid)
+        if lk is not None and not lk.locked():
+            self._locks.pop(sid, None)
         for tasks in (self._summary_tasks, self._preheat_tasks, self._background_merge_tasks):
             t = tasks.pop(sid, None)
             if t is not None and not t.done():
@@ -1126,8 +1131,12 @@ class AutoDeleteSessionPlugin(BasePlugin):
             return
         # write_through=False：删除前记录当前记忆指纹，用于忽略这次自删事件
         try:
+            now_ts = time.time()
+            for _k in [k for k, v in self._own_deletes.items()
+                       if isinstance(v, tuple) and now_ts - v[1] > 60.0]:
+                self._own_deletes.pop(_k, None)
             old_flat = await self._sm_read_flat(sid)
-            self._own_deletes[sid] = (self._flat_fp(old_flat), time.time())
+            self._own_deletes[sid] = (self._flat_fp(old_flat), now_ts)
         except Exception:
             pass
         res = sm.delete_session(sid)

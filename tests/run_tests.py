@@ -1035,6 +1035,25 @@ def main() -> int:
               f"manual={plugin31._clamped_keep(6, apply_rounds_cap=False)} auto={plugin31._clamped_keep(6)}")
         await plugin31.terminate()
 
+        # ---- S32 CCS 冲突探测：目录 manifest 扫描（加载顺序无关）----
+        spec32 = importlib.util.spec_from_file_location("ads_compat_t", PLUGIN_DIR / "compat.py")
+        ads_compat = importlib.util.module_from_spec(spec32)
+        spec32.loader.exec_module(ads_compat)
+        fp32 = data_dir / "fake_plugins_s32"
+        d32 = fp32 / "ccsdir"
+        d32.mkdir(parents=True, exist_ok=True)
+        (d32 / "manifest.json").write_text(
+            json.dumps({"plugin_id": "KiraAI-ContextCondensation"}), encoding="utf-8")
+
+        class _FakePM32:
+            plugin_dir = fp32
+            plugin_instances = {}
+            def has_plugin(self, pid):
+                return False
+
+        check("S32 compat 目录扫描找到未加载 CCS",
+              ads_compat.find_ccs_plugin_id(_FakePM32()) == "KiraAI-ContextCondensation")
+
     asyncio.run(main_run())
 
     failed = [c for c in CHECKS if not c[1]]
