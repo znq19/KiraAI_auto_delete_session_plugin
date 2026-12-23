@@ -472,7 +472,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
             own_list[:] = [e for e in own_list
                            if isinstance(e, (list, tuple)) and len(e) >= 2
                            and isinstance(e[1], (int, float))
-                           and (e[1] == 0.0 or now - e[1] < 60.0)]
+                           and not isinstance(e[1], bool)
+                           and now - e[1] < 60.0]
             if own_list:
                 old_flat = [
                     m for c in (payload.get("old_memory") or []) if isinstance(c, list)
@@ -1260,7 +1261,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 lst = self._own_deletes.get(_k) or []
                 lst = [e for e in lst if isinstance(e, (list, tuple)) and len(e) >= 2
                        and isinstance(e[1], (int, float))
-                       and now_ts - e[1] <= 60.0]
+                       and not isinstance(e[1], bool)
+                       and now_ts - e[1] < 60.0]
                 if lst:
                     self._own_deletes[_k] = lst
                 else:
@@ -1639,12 +1641,13 @@ class AutoDeleteSessionPlugin(BasePlugin):
                     if self.enable_summary_logging:
                         logger.info(f"[摘要调试] [持续压缩] {sid} 谱系已变更，不写入 pending")
                     return
-                if len(self._preheat_pending) >= 256 and sid not in self._preheat_pending:
+                # LRU：已存在的 sid 先摘除，写入后移到末尾，避免热会话被先挤掉
+                if sid in self._preheat_pending:
+                    self._preheat_pending.pop(sid, None)
+                if len(self._preheat_pending) >= 256:
                     for _k in list(self._preheat_pending):
                         if len(self._preheat_pending) <= 255:
                             break
-                        if _k == sid:
-                            continue
                         _t = self._preheat_tasks.get(_k)
                         if _t is not None and not _t.done():
                             continue

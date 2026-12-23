@@ -183,7 +183,7 @@ A: ADS 按 `字符数 / chars_per_token` 估算，只统计会话记忆（不含
 - **旧配置一次性迁移**：`initialize()` 若发现 1.x 顶层扁平键，会迁入 section 并回写配置文件（旧键移除），且只覆盖仍为框架默认值的 section 字段——用户已在 section 自定义的非默认值优先保留；`_pick` 遇旧键为 null 回落 section；后台合并/自压缩任务结束按身份摘除、谱系清理只保留仍活跃任务/pending 条目。
 - **市场兼容与健壮性（2.1.8 二轮）**：`handle_ccs_conflict` 补充扫描 `plugins` 目录 `manifest.json`——3.x 按目录顺序逐个加载，若 CCS 排在本插件之后，`has_plugin` 为 False 会漏判互斥；现在任意加载顺序都会提前 `set_plugin_enabled(False)`（实测 ADS→CCS / CCS→ADS 均只剩一个生效）。`_forget_session` 谱系改为递增（防止清空时在飞旧任务 gen=0 又匹配上重置后的 0），并清理空闲 per-sid 锁与过期 `_own_deletes` 记录。
 - **兼容性收尾（三轮）**：1.x 旧扁平配置（顶层 `max_tokens` 等）在框架预填 section 默认值后仍优先采用旧值（`_pick` 跨版本取值）；`_host_window()` 对 3.5.x property 抛错做兜底；`_forget_session` 谱系字典超过 1024 条时清理无在飞任务/未持锁的旧条目。
-- **测试**：集成测试 67 → 88 checks（新增 S21–S33 覆盖上述竞态/阻塞/自删/空转/rounds 钳制/收敛/命令文案场景）；测试桩兼容 KiraAI 3.5.x（`SessionManager` 移除 `initialize()`）与 2.34.8。另通过三插件联合 E2E 与插件市场兼容测试（CCS/history/ADS 互斥、KSM/sustained-chat 重放、alife_memory_z/worldbook/payload-defense/midflight/kiraos/output_word_replacer 共存回合）。
+- **测试**：集成测试 67 → 101 checks（新增 S21–S38 覆盖竞态/阻塞/自删/空转/rounds 钳制/收敛/命令文案/旧配置迁移/容量裁剪/同秒排序场景）；测试桩兼容 KiraAI 3.5.x（`SessionManager` 移除 `initialize()`）与 2.34.8。另通过三插件联合 E2E 与插件市场兼容测试（CCS/history/ADS 互斥、KSM/sustained-chat 重放、alife_memory_z/worldbook/payload-defense/midflight/kiraos/output_word_replacer 共存回合）。
 
 ### 2.1.7
 
@@ -194,7 +194,7 @@ A: ADS 按 `字符数 / chars_per_token` 估算，只统计会话记忆（不含
 - **3.0 写回竞态修复**：后台摘要写回前等框架 `_write_lock` 释放 + 头部摘要校验 + 重开谱系 `gen` 校验；实测"重开 + 立即 append"3/3 丢轮的场景现在 3 chunks 完整保留。
 - **多步回合去重**：`post_reply_continuous_compress` 按 `event_id` 每回合只做一次 DB 读取 + 汇总。
 - **诊断提示**：框架已裁旧轮次但 token 未到阈值时，每会话提示一次（调低 `max_tokens` / 调大 `max_memory_length` / 改用 `either`）。
-- 集成测试 54 → **67 checks**（双世代 3.0.1 / 2.34.8 全通过）。
+- 集成测试 54 → **67 checks**（双世代 3.5.2 / 2.34.8 全通过）。
 
 ### 2.1.6
 

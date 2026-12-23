@@ -1170,6 +1170,51 @@ def main() -> int:
               plugin35._reset_gen.get(sid35, 0) == g35 + 1,
               plugin35._reset_gen.get(sid35, 0))
 
+        # S36：store 同秒更新键裁剪存活 & reload 后顺序不反转
+        _real_time = _time2.time
+        _time2.time = lambda: 1800000000.0
+        try:
+            st36_path = data_dir / "store_prune_tie.json"
+            st36 = ssum.CumulativeSummaryStore(st36_path)
+            st36.load()
+            for i in range(500):
+                st36.set(f"k{i:03d}", f"S{i}")
+            st36.set("k000", "UPDATED")
+            st36.set("k500", "NEW")
+            st36.save()
+            ok36 = (st36.get("k000") == "UPDATED" and st36.get("k500") == "NEW"
+                    and len(st36._data) == 500)
+            st36b = ssum.CumulativeSummaryStore(st36_path)
+            st36b.load()
+            st36b.set("k501", "NEWER")
+            st36b.save()
+            ok36b = (st36b.get("k000") == "UPDATED" and st36b.get("k500") == "NEW"
+                     and st36b.get("k501") == "NEWER")
+        finally:
+            _time2.time = _real_time
+        check("S36 store 同秒裁剪保留刚更新键", ok36, (st36.get("k000"), len(st36._data)))
+        check("S36b store reload 后同秒裁剪顺序不反转", ok36b,
+              (st36b.get("k000"), st36b.get("k500"), st36b.get("k501")))
+        # S37：布尔配置显式 null 回落默认 True
+        plugin37 = Plugin(ctx, mk_cfg(
+            section_summary_cumulative={"cumulative_summary": None},
+            section_summary_preprocess={"preprocess_tool_results": None},
+            section_summary_optimize={"preheat_summary": None, "replace_concat_after_merge": None},
+        ))
+        check("S37 布尔配置 null 回落默认",
+              plugin37.cumulative_summary is True and plugin37.preprocess_tool_results is True
+              and plugin37.preheat_summary is True and plugin37.replace_concat_after_merge is True)
+        # S38：畸形自删条目不抛异常且按外部删除清理
+        plugin38 = Plugin(ctx, legacy_cfg33)
+        sid38 = "test:dm:s38"
+        plugin38._own_deletes[sid38] = [[plugin38._flat_fp(flatA), "bad"], None,
+                                        [plugin38._flat_fp(flatB), True]]
+        g38 = plugin38._reset_gen.get(sid38, 0)
+        await plugin38._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid38, "old_memory": [[flatA[0]]]}))
+        check("S38 畸形自删条目安全降级为外部删除",
+              plugin38._reset_gen.get(sid38, 0) == g38 + 1)
+
     asyncio.run(main_run())
 
     failed = [c for c in CHECKS if not c[1]]
