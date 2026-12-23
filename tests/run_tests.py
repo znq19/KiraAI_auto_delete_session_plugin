@@ -1145,6 +1145,30 @@ def main() -> int:
         st2.load()
         check("S34 摘要 store 超过 500 条自动裁剪", len(st2._data) <= 500,
               len(st2._data))
+        # S35：多个自删指纹逐个消费，外部删除仍清空
+        import time as _time2
+        plugin35 = Plugin(ctx, legacy_cfg33)
+        sid35 = "test:dm:s35"
+        flatA = [{"role": "user", "content": "A"}]
+        flatB = [{"role": "user", "content": "B"}]
+        plugin35._own_deletes[sid35] = [
+            [plugin35._flat_fp(flatA), _time2.time()],
+            [plugin35._flat_fp(flatB), _time2.time()],
+        ]
+        await plugin35._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid35, "old_memory": [[flatA[0]]]}))
+        check("S35 第一个自删事件只消费对应指纹",
+              len(plugin35._own_deletes.get(sid35, [])) == 1,
+              plugin35._own_deletes.get(sid35))
+        await plugin35._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid35, "old_memory": [[flatB[0]]]}))
+        check("S35 第二个自删事件消费后清理记录", sid35 not in plugin35._own_deletes)
+        g35 = plugin35._reset_gen.get(sid35, 0)
+        await plugin35._on_session_deleted_event(types.SimpleNamespace(payload={
+            "session": sid35, "old_memory": [[{"role": "user", "content": "EXT"}]]}))
+        check("S35 外部删除仍触发清理/谱系递增",
+              plugin35._reset_gen.get(sid35, 0) == g35 + 1,
+              plugin35._reset_gen.get(sid35, 0))
 
     asyncio.run(main_run())
 
