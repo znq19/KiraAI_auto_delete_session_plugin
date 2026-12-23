@@ -1111,6 +1111,17 @@ def main() -> int:
               plugin33c.max_tokens == 10000 and plugin33c.keep_recent_turns == 5,
               f"{plugin33c.max_tokens}/{plugin33c.keep_recent_turns}")
         await plugin33b.terminate()
+        # S33c：section 已是用户自定义非默认值时，迁移只移除旧键，不覆盖新值
+        keep_cfg = _copy.deepcopy(legacy_cfg33)
+        keep_cfg["section_basic"]["max_tokens"] = 30000
+        plugin33d = Plugin(ctx, keep_cfg)
+        await plugin33d.initialize()
+        check("S33c 迁移不覆盖 section 非默认自定义值",
+              "max_tokens" not in keep_cfg
+              and keep_cfg["section_basic"]["max_tokens"] == 30000
+              and plugin33d.max_tokens == 30000,
+              f"{plugin33d.max_tokens}/{keep_cfg['section_basic'].get('max_tokens')}")
+        await plugin33d.terminate()
 
     asyncio.run(main_run())
 

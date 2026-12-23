@@ -279,6 +279,18 @@ class AutoDeleteSessionPlugin(BasePlugin):
             "section_reset": ("write_through", "trigger_mode",
                               "trigger_rounds", "move_time_to_tail"),
         }
+        # 只在 section 仍是框架默认值时才用旧值迁移；用户已在 section 里
+        # 设置过非默认值则保留 section 值，仅移除旧顶层键，绝不覆盖新设置。
+        fw_defaults = {
+            "max_tokens": 10000,
+            "chars_per_token": 2.0,
+            "check_interval_seconds": 60,
+            "keep_recent_turns": 5,
+            "write_through": True,
+            "trigger_mode": "tokens",
+            "trigger_rounds": 0,
+            "move_time_to_tail": True,
+        }
         moved = False
         for sec_name, keys in groups.items():
             sec = cfg.get(sec_name)
@@ -288,7 +300,8 @@ class AutoDeleteSessionPlugin(BasePlugin):
             for key in keys:
                 if key in cfg:
                     val = cfg.pop(key)
-                    if val is not None:
+                    cur = sec.get(key)
+                    if val is not None and (cur is None or cur == fw_defaults.get(key)):
                         sec[key] = val
                     moved = True
         if not moved:
