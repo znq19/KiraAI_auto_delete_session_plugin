@@ -50,10 +50,13 @@ class AutoDeleteSessionPlugin(BasePlugin):
             fw_def = default if framework_default is None else framework_default
             if key in section:
                 val = section.get(key)
-                if key in cfg and val == fw_def:
-                    return cfg.get(key)
+                legacy = cfg.get(key)
+                # 旧键为 null 或 section 已写非默认值 → 以 section 为准
+                if legacy is not None and key in cfg and val == fw_def:
+                    return legacy
                 return val
-            return cfg.get(key, default)
+            legacy = cfg.get(key)
+            return default if legacy is None else legacy
 
         self.max_tokens = int(_pick(basic, "max_tokens", 10000))
         self.chars_per_token = float(_pick(basic, "chars_per_token", 2.0))
@@ -261,7 +264,52 @@ class AutoDeleteSessionPlugin(BasePlugin):
         # post_reply 每回合只做一次 DB 读取 + 汇总
         self._last_post_eid: Dict[str, str] = {}
 
+    def _migrate_legacy_flat_config(self) -> None:
+        """一次性把 1.x 顶层扁平配置迁入 section 并回写配置文件。
+
+        框架预填 section 默认值后，旧顶层键若一直留在 cfg 里，会让用户在
+        section 里把值改回默认时被旧值压住；迁移后旧键消失，section 成唯一真相。
+        """
+        cfg = self.plugin_cfg if isinstance(self.plugin_cfg, dict) else None
+        if not isinstance(cfg, dict):
+            return
+        groups = {
+            "section_basic": ("max_tokens", "chars_per_token",
+                              "check_interval_seconds", "keep_recent_turns"),
+            "section_reset": ("write_through", "trigger_mode",
+                              "trigger_rounds", "move_time_to_tail"),
+        }
+        moved = False
+        for sec_name, keys in groups.items():
+            sec = cfg.get(sec_name)
+            if not isinstance(sec, dict):
+                sec = {}
+                cfg[sec_name] = sec
+            for key in keys:
+                if key in cfg:
+                    val = cfg.pop(key)
+                    if val is not None:
+                        sec[key] = val
+                    moved = True
+        if not moved:
+            return
+        try:
+            from core.utils.path_utils import get_config_path
+            pid = self.ctx.get_plugin_data_dir().name
+            path = get_config_path() / "plugins" / f"{pid}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cfg, indent=4, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
+
     async def initialize(self):
+        # 旧 1.x 顶层扁平配置：一次性迁入 section 并回写，避免旧键永久遮住后续修改
+        try:
+            self._migrate_legacy_flat_config()
+        except Exception:
+            pass
         if hasattr(self.ctx, 'session_mgr'):
             self.session_mgr = self.ctx.session_mgr
         else:
@@ -492,10 +540,14 @@ class AutoDeleteSessionPlugin(BasePlugin):
                 t.cancel()
         # 谱系只增不删会随短命会话缓慢增长：超过上限时清理无在飞任务/未持锁的旧条目
         if len(self._reset_gen) > 1024:
+            alive = lambda d: {k for k, t in d.items() if t is not None and not t.done()}
             active = (
-                set(self._summary_tasks)
-                | set(self._preheat_tasks)
-                | set(self._background_merge_tasks)
+                alive(self._summary_tasks)
+                | alive(self._preheat_tasks)
+                | alive(self._background_merge_tasks)
+                | set(self._preheat_pending)
+                | set(self._pending_replace)
+                | set(self._pending_replace_gen)
                 | {sid}
             )
             for _k in list(self._reset_gen):
@@ -1337,9 +1389,14 @@ class AutoDeleteSessionPlugin(BasePlugin):
         task = self._background_merge_tasks.get(sid)
         if task is not None and not task.done():
             return
-        self._background_merge_tasks[sid] = asyncio.create_task(
-            self._run_background_merge(sid)
-        )
+        async def _run_guarded():
+            try:
+                await self._run_background_merge(sid)
+            finally:
+                if self._background_merge_tasks.get(sid) is asyncio.current_task():
+                    self._background_merge_tasks.pop(sid, None)
+
+        self._background_merge_tasks[sid] = asyncio.create_task(_run_guarded())
 
     async def _self_compress_run(self, sid: str):
         """append_only 超长时的后台自压缩兜底。"""
@@ -1393,9 +1450,14 @@ class AutoDeleteSessionPlugin(BasePlugin):
         task = self._background_merge_tasks.get(sid)
         if task is not None and not task.done():
             return
-        self._background_merge_tasks[sid] = asyncio.create_task(
-            self._self_compress_run(sid)
-        )
+        async def _run_guarded():
+            try:
+                await self._self_compress_run(sid)
+            finally:
+                if self._background_merge_tasks.get(sid) is asyncio.current_task():
+                    self._background_merge_tasks.pop(sid, None)
+
+        self._background_merge_tasks[sid] = asyncio.create_task(_run_guarded())
 
     # ── 持续后台压缩 ───────────────────────────────────────────────
 

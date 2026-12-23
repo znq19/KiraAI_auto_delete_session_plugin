@@ -1055,6 +1055,21 @@ def main() -> int:
               ads_compat.find_ccs_plugin_id(_FakePM32()) == "KiraAI-ContextCondensation")
         check("S32 compat 空 plugin_dir 不扫 CWD",
               ads_compat.find_ccs_plugin_id(types.SimpleNamespace(plugin_dir="", has_plugin=lambda p: False, is_plugin_enabled=lambda p: True)) is None)
+        # 加强：CWD 换成含 CCS manifest 的目录，空 plugin_dir 仍必须返回 None
+        import os as _os
+        cwd_old = _os.getcwd()
+        fake_cwd = data_dir / "fake_cwd_s32"
+        (fake_cwd / "ccs_in_cwd").mkdir(parents=True, exist_ok=True)
+        (fake_cwd / "ccs_in_cwd" / "manifest.json").write_text(
+            json.dumps({"plugin_id": "KiraAI-ContextCondensation"}), encoding="utf-8")
+        try:
+            _os.chdir(fake_cwd)
+            check("S32 空 plugin_dir 不误扫当前工作目录 manifest",
+                  ads_compat.find_ccs_plugin_id(types.SimpleNamespace(
+                      plugin_dir="", has_plugin=lambda p: False,
+                      is_plugin_enabled=lambda p: True)) is None)
+        finally:
+            _os.chdir(cwd_old)
 
         # ---- S33 旧扁平配置：框架预填 section 默认值后旧值仍生效 ----
         legacy_cfg33 = {
@@ -1077,6 +1092,25 @@ def main() -> int:
               and plugin33.trigger_rounds == 20
               and plugin33.move_time_to_tail is False,
               f"{plugin33.max_tokens}/{plugin33.chars_per_token}/{plugin33.check_interval}/{plugin33.keep_recent_turns}")
+        # S33b：initialize 一次性迁移旧键到 section 并回写，之后用户改回默认值生效
+        import copy as _copy
+        mig_cfg = _copy.deepcopy(legacy_cfg33)
+        plugin33b = Plugin(ctx, mig_cfg)
+        await plugin33b.initialize()
+        check("S33b initialize 迁移旧扁平键到 section",
+              all(k not in mig_cfg for k in ("max_tokens", "keep_recent_turns", "write_through"))
+              and mig_cfg["section_basic"]["max_tokens"] == 20000
+              and mig_cfg["section_basic"]["keep_recent_turns"] == 8
+              and mig_cfg["section_reset"]["write_through"] is False,
+              str({k: mig_cfg.get(k) for k in ("max_tokens", "write_through")}))
+        after_cfg = _copy.deepcopy(mig_cfg)
+        after_cfg["section_basic"]["max_tokens"] = 10000
+        after_cfg["section_basic"]["keep_recent_turns"] = 5
+        plugin33c = Plugin(ctx, after_cfg)
+        check("S33b 迁移后用户改回默认值生效（旧键不再压 section）",
+              plugin33c.max_tokens == 10000 and plugin33c.keep_recent_turns == 5,
+              f"{plugin33c.max_tokens}/{plugin33c.keep_recent_turns}")
+        await plugin33b.terminate()
 
     asyncio.run(main_run())
 
